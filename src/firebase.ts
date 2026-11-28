@@ -26,7 +26,10 @@ import firebaseConfig from '../firebase-applet-config.json';
 import { TripEvent, UserProfile } from './types';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const firestoreDbId =
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+  'ai-studio-departlyreactive-2bf05fa3-f330-43fc-a812-4469e22041f1';
+export const db = getFirestore(app, firestoreDbId);
 export const auth = getAuth(app);
 
 export enum OperationType {
@@ -263,6 +266,47 @@ export async function loadUserProfileFromFirestore(uid: string): Promise<UserPro
   }
 }
 
+export async function ensureUserProfileForGoogleUser(
+  firebaseUser: User,
+  baseProfile: UserProfile
+): Promise<UserProfile> {
+  const existing = await loadUserProfileFromFirestore(firebaseUser.uid);
+  if (existing) {
+    return existing;
+  }
+
+  const rawPrefix = (firebaseUser.email || firebaseUser.displayName || 'utilizador')
+    .split('@')[0]
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 20);
+  const safeUsername =
+    rawPrefix.length >= 3 ? `${rawPrefix}_${firebaseUser.uid.slice(0, 5)}` : `user_${firebaseUser.uid.slice(0, 8)}`;
+  const cleanEmail = firebaseUser.email || `${safeUsername}@departly.app`;
+  const displayName = firebaseUser.displayName || rawPrefix || 'Utilizador Departly';
+
+  const newProfile: UserProfile = {
+    ...baseProfile,
+    uid: firebaseUser.uid,
+    username: safeUsername.slice(0, 32),
+    name: displayName.slice(0, 80),
+    email: cleanEmail.slice(0, 160),
+    role: 'Membro Departly',
+  };
+
+  const path = `users/${firebaseUser.uid}`;
+  try {
+    await setDoc(doc(db, 'users', firebaseUser.uid), {
+      ...buildProfileDocData(firebaseUser.uid, newProfile.username!, newProfile.email, newProfile),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+
+  return newProfile;
+}
+
 export async function updateUserProfileInFirestore(
   uid: string,
   patch: Partial<UserProfile>
@@ -309,18 +353,23 @@ export async function updateUserProfileInFirestore(
   }
 }
 
+function serializeAttendees(attendees: TripEvent['attendees']) {
+  return (attendees || []).slice(0, 20).map((a) => ({
+    name: clampString(a.name || a.nickname || a.email.split('@')[0], 80) || 'Destinatário',
+    ...(a.nickname ? { nickname: clampString(a.nickname, 60) } : {}),
+    role: clampString(a.role || 'Destinatário', 60) || 'Destinatário',
+    email: clampString(a.email, 160),
+    ...(a.phone ? { phone: clampString(a.phone, 40) } : {}),
+  }));
+}
+
 function serializeTripForFirestore(uid: string, trip: TripEvent) {
   const base: Record<string, unknown> = {
     id: clampString(trip.id, 128),
     userId: uid,
     title: clampString(trip.title, 120) || 'Compromisso',
     clientName: clampString(trip.clientName, 100) || 'Cliente',
-    attendees: (trip.attendees || []).slice(0, 20).map((a) => ({
-      name: clampString(a.name, 80),
-      role: clampString(a.role, 60),
-      email: clampString(a.email, 160),
-      ...(a.phone ? { phone: clampString(a.phone, 40) } : {}),
-    })),
+    attendees: serializeAttendees(trip.attendees),
     originAddress: clampString(trip.originAddress, 300) || 'Origem',
     destinationAddress: clampString(trip.destinationAddress, 300) || 'Destino',
     scheduledTime: clampString(trip.scheduledTime, 10) || '09:00',
@@ -367,6 +416,21 @@ function serializeTripForFirestore(uid: string, trip: TripEvent) {
   if (typeof trip.delayOffsetMin === 'number') {
     base.delayOffsetMin = Math.min(600, Math.max(0, trip.delayOffsetMin));
   }
+  if (typeof trip.autoAiWarningEnabled === 'boolean') {
+    base.autoAiWarningEnabled = trip.autoAiWarningEnabled;
+  }
+  if (trip.lastEmailSentAt !== undefined) {
+    base.lastEmailSentAt = clampString(trip.lastEmailSentAt, 16);
+  }
+  if (typeof trip.lastNotifiedDelayMin === 'number') {
+    base.lastNotifiedDelayMin = Math.min(1440, Math.max(0, trip.lastNotifiedDelayMin));
+  }
+  if (trip.lastEmailError !== undefined) {
+    base.lastEmailError = clampString(trip.lastEmailError, 300);
+  }
+  if (typeof trip.lastEmailRecipientCount === 'number') {
+    base.lastEmailRecipientCount = Math.min(20, Math.max(0, trip.lastEmailRecipientCount));
+  }
 
   return base;
 }
@@ -404,6 +468,24 @@ export async function updateTripFieldsInFirestore(
   }
   if (patch.notes !== undefined) {
     cleanPatch.notes = clampString(patch.notes, 500);
+  }
+  if (patch.attendees !== undefined) {
+    cleanPatch.attendees = serializeAttendees(patch.attendees);
+  }
+  if (patch.autoAiWarningEnabled !== undefined) {
+    cleanPatch.autoAiWarningEnabled = Boolean(patch.autoAiWarningEnabled);
+  }
+  if (patch.lastEmailSentAt !== undefined) {
+    cleanPatch.lastEmailSentAt = clampString(patch.lastEmailSentAt, 16);
+  }
+  if (patch.lastNotifiedDelayMin !== undefined) {
+    cleanPatch.lastNotifiedDelayMin = Math.min(1440, Math.max(0, Number(patch.lastNotifiedDelayMin)));
+  }
+  if (patch.lastEmailError !== undefined) {
+    cleanPatch.lastEmailError = clampString(patch.lastEmailError, 300);
+  }
+  if (patch.lastEmailRecipientCount !== undefined) {
+    cleanPatch.lastEmailRecipientCount = Math.min(20, Math.max(0, Number(patch.lastEmailRecipientCount)));
   }
 
   try {
@@ -456,6 +538,11 @@ export function subscribeUserTrips(
           transitMode: data.transitMode || 'car',
           distanceKm: typeof data.distanceKm === 'number' ? data.distanceKm : 0,
           delayOffsetMin: data.delayOffsetMin,
+          autoAiWarningEnabled: Boolean(data.autoAiWarningEnabled),
+          lastEmailSentAt: data.lastEmailSentAt,
+          lastNotifiedDelayMin: typeof data.lastNotifiedDelayMin === 'number' ? data.lastNotifiedDelayMin : undefined,
+          lastEmailError: data.lastEmailError,
+          lastEmailRecipientCount: typeof data.lastEmailRecipientCount === 'number' ? data.lastEmailRecipientCount : undefined,
         };
       });
       onTrips(loaded);

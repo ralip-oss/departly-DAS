@@ -244,6 +244,23 @@
         "delayOffsetMin": {
           "type": "number"
         },
+        "autoAiWarningEnabled": {
+          "type": "boolean"
+        },
+        "lastEmailSentAt": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "lastNotifiedDelayMin": {
+          "type": "number"
+        },
+        "lastEmailError": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "lastEmailRecipientCount": {
+          "type": "number"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

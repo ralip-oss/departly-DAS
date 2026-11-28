@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { TripEvent, AppLanguage } from '../types';
+import { TripEvent, TripAttendee, AppLanguage } from '../types';
 import {
   X,
   MapPin,
@@ -15,10 +15,12 @@ import {
   Sparkles,
   ChevronDown,
   Navigation as NavigationIcon,
+  Mail,
 } from 'lucide-react';
 import { Button, FloatingInput, BufferSlider } from '../components/UIComponents';
 import { PlacesAutocompleteInput, PlaceResult } from '../components/PlacesAutocompleteInput';
 import { GoogleMapView } from '../components/GoogleMapView';
+import { RecipientManager } from '../components/RecipientManager';
 import { translations } from '../i18n';
 import { formatDuration } from '../utils/formatTime';
 
@@ -44,6 +46,7 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
   // Form State
   const [title, setTitle] = useState('');
   const [clientName, setClientName] = useState('');
+  const [recipients, setRecipients] = useState<TripAttendee[]>([]);
   const [departAddress, setDepartAddress] = useState('');
   const [destinationAddress, setDestinationAddress] = useState('');
   const [originCoords, setOriginCoords] = useState<{ lat: number; lng: number } | null>(null);
@@ -53,6 +56,7 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
   const [travelTimeMin, setTravelTimeMin] = useState(18);
   const [distanceKm, setDistanceKm] = useState(8.5);
   const [injectCalendar, setInjectCalendar] = useState(true);
+  const [autoAiWarningEnabled, setAutoAiWarningEnabled] = useState(false);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false); // Closed by default
   const [isLocating, setIsLocating] = useState(false);
   const [showGpsModal, setShowGpsModal] = useState(false);
@@ -65,6 +69,7 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
       setStep(1);
       setTitle('');
       setClientName('');
+      setRecipients([]);
       setDepartAddress('');
       setDestinationAddress('');
       setOriginCoords(null);
@@ -72,6 +77,7 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
       setBufferMin(12);
       setTravelTimeMin(18);
       setDistanceKm(8.5);
+      setAutoAiWarningEnabled(false);
       setIsPreviewOpen(false);
       setIsLocating(false);
       setShowGpsModal(false);
@@ -187,17 +193,30 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
     const finalOriginCoords = originCoords || { lat: 38.7223, lng: -9.1485 };
     const finalDestCoords = destCoords || { lat: 38.7675, lng: -9.0988 };
 
+    const derivedClientName =
+      clientName.trim() ||
+      recipients[0]?.nickname ||
+      recipients[0]?.name ||
+      (language === 'en' ? 'New Client' : 'Novo Cliente');
+
+    const finalAttendees: TripAttendee[] =
+      recipients.length > 0
+        ? recipients
+        : clientName.trim()
+        ? [
+            {
+              name: clientName.trim(),
+              role: language === 'en' ? 'Guest Client' : 'Cliente Convidado',
+              email: '',
+            },
+          ]
+        : [];
+
     const newTrip: TripEvent = {
       id: `trip-${Date.now()}`,
       title: title || (language === 'en' ? 'Client Meeting' : 'Reunião Comercial'),
-      clientName: clientName || (language === 'en' ? 'New Client' : 'Novo Cliente'),
-      attendees: [
-        {
-          name: clientName || (language === 'en' ? 'New Client' : 'Novo Cliente'),
-          role: language === 'en' ? 'Guest Client' : 'Cliente Convidado',
-          email: 'cliente@empresa.pt',
-        },
-      ],
+      clientName: derivedClientName,
+      attendees: finalAttendees,
       originAddress: departAddress || 'Avenida da Liberdade 245, Lisboa',
       destinationAddress: destinationAddress || 'Alameda dos Oceanos 41, Lisboa',
       originCoordinates: finalOriginCoords,
@@ -213,6 +232,7 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
       calendarBlockInjected: injectCalendar,
       transitMode: 'car',
       distanceKm,
+      autoAiWarningEnabled,
     };
 
     onCreateTrip(newTrip);
@@ -306,6 +326,21 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
                     value={clientName}
                     onChange={(e) => setClientName(e.target.value)}
                   />
+
+                  {/* MULTI-RECIPIENT EMAILS & NICKNAMES FOR GMAIL LATE WARNINGS */}
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-mono-telemetry font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wider block">
+                      {language === 'en'
+                        ? 'Gmail Late Warning Recipients (Optional)'
+                        : 'Destinatários de Aviso de Atraso (Gmail)'}
+                    </label>
+                    <RecipientManager
+                      recipients={recipients}
+                      onChange={setRecipients}
+                      language={language}
+                      compact
+                    />
+                  </div>
 
                   {/* DEPART ADDRESS WITH GOOGLE MAPS PLACES AUTOCOMPLETE & GPS BUTTON */}
                   <div className="space-y-1.5">
@@ -456,6 +491,33 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
                       checked={injectCalendar}
                       onChange={(e) => setInjectCalendar(e.target.checked)}
                       className="w-5 h-5 accent-[#29B6F6] rounded shrink-0 mt-0.5"
+                    />
+                  </div>
+
+                  {/* Optional Aviso IA Automatic Email Toggle */}
+                  <div className="p-3.5 sm:p-4 rounded-2xl bg-white dark:bg-[#131D2E] border border-[#E1E6F0] dark:border-[#2A374A] flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-[#FF6B57] shrink-0">
+                        <Mail size={20} />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <h4 className="font-headline font-bold text-sm text-[#0F172A] dark:text-white break-words">
+                          {language === 'en'
+                            ? 'Automatic Gmail "Aviso IA" Warning'
+                            : 'Aviso IA Automático por Gmail'}
+                        </h4>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 break-words">
+                          {language === 'en'
+                            ? 'Automatically emails all recipients from your Gmail if ETA passes meeting time (updates only if delay grows ≥ 10 min).'
+                            : 'Envia e-mail automático em Português pela sua conta Gmail se o ETA passar a hora da reunião (1x por viagem; atualiza só se o atraso crescer ≥ 10 min).'}
+                        </p>
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autoAiWarningEnabled}
+                      onChange={(e) => setAutoAiWarningEnabled(e.target.checked)}
+                      className="w-5 h-5 accent-[#FF6B57] rounded shrink-0 mt-0.5"
                     />
                   </div>
 

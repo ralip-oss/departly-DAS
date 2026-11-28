@@ -20,6 +20,7 @@ import {
   LogOut,
 } from 'lucide-react';
 import { Toggle, BufferSlider, Button, FloatingInput } from '../components/UIComponents';
+import { GoogleSignInButton } from '../components/GoogleSignInButton';
 import { translations } from '../i18n';
 import {
   isValidUsernameFormat,
@@ -36,6 +37,11 @@ interface ProfileSettingsScreenProps {
   onChangeTimeOfDay: (time: TimeOfDay) => void;
   onToggleDemoState: (stateType: 'empty' | 'loading' | 'error' | 'none') => void;
   currentDemoState: 'empty' | 'loading' | 'error' | 'none';
+  gmailConnectedEmail?: string | null;
+  onConnectGmail?: () => Promise<void>;
+  onDisconnectGmail?: () => void;
+  gmailConnecting?: boolean;
+  gmailError?: string | null;
 }
 
 export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
@@ -46,6 +52,11 @@ export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
   onChangeTimeOfDay,
   onToggleDemoState,
   currentDemoState,
+  gmailConnectedEmail,
+  onConnectGmail,
+  onDisconnectGmail,
+  gmailConnecting = false,
+  gmailError = null,
 }) => {
   const t = translations[profile.language || 'pt'];
   const isEn = profile.language === 'en';
@@ -254,6 +265,73 @@ export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
               <LogOut size={13} /> {t.logoutToGuest}
             </button>
           </div>
+        )}
+      </div>
+
+      {/* GMAIL OAUTH INTEGRATION CARD (IN-MEMORY TOKEN ONLY) */}
+      <div className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-[#10192A] border border-[#E1E6F0] dark:border-[#243248] shadow-sm space-y-3">
+        <div className="flex items-start justify-between gap-2 min-w-0">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <div className="p-2 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-[#FF6B57] shrink-0">
+              <Mail size={18} />
+            </div>
+            <div className="min-w-0 flex-1">
+              <h3 className="font-headline font-bold text-base text-[#0F172A] dark:text-white break-words">
+                {isEn ? 'Gmail — Late Warnings (Your Account)' : 'Gmail — Avisos de Atraso (Conta Própria)'}
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 break-words">
+                {isEn
+                  ? 'Sign in with Google to authorize automatic "Aviso IA" emails. Tokens stay in memory only.'
+                  : 'Inicie sessão com o Google para enviar avisos de atraso pela sua própria conta. O token nunca é guardado no navegador.'}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {gmailConnectedEmail ? (
+          <div className="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0 flex-1 text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 size={15} className="shrink-0" />
+              <span className="font-mono-telemetry text-xs font-semibold truncate">
+                {isEn ? 'Connected:' : 'Ligado:'} {gmailConnectedEmail}
+              </span>
+            </div>
+            {onDisconnectGmail && (
+              <button
+                type="button"
+                onClick={onDisconnectGmail}
+                className="text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline shrink-0 whitespace-nowrap"
+              >
+                {isEn ? 'Disconnect' : 'Desligar Sessão'}
+              </button>
+            )}
+          </div>
+        ) : (
+          onConnectGmail && (
+            <div className="flex flex-col items-start gap-2 pt-1">
+              <GoogleSignInButton
+                onClick={() => {
+                  void onConnectGmail();
+                }}
+                disabled={gmailConnecting}
+                label={
+                  gmailConnecting
+                    ? isEn
+                      ? 'Connecting...'
+                      : 'A ligar...'
+                    : isEn
+                    ? 'Sign in with Google'
+                    : 'Iniciar sessão com o Google'
+                }
+              />
+            </div>
+          )
+        )}
+
+        {gmailError && (
+          <p className="text-xs text-rose-600 dark:text-rose-400 font-mono-telemetry break-words">
+            {gmailError}
+          </p>
         )}
       </div>
 

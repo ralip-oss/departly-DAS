@@ -16,9 +16,11 @@ import {
   ArrowRight,
   ShieldCheck,
   Mic,
+  Mail,
 } from 'lucide-react';
 import { translations } from '../i18n';
 import { formatDuration } from '../utils/formatTime';
+import { computeTripLiveEta } from '../utils/etaCalculator';
 
 interface ArrivalPredictionWidgetProps {
   trip: TripEvent | null;
@@ -83,48 +85,16 @@ export const ArrivalPredictionWidget: React.FC<ArrivalPredictionWidgetProps> = (
     );
   }
 
-  // Calculate live ETA
-  // Live Travel Time = base travel time + traffic offset
-  const liveDriveDurationMin = trip.travelTimeMin + trafficOffsetMin;
-
-  // Calculate ETA timestamp from current live clock
-  const liveEtaDate = new Date(currentTime.getTime() + liveDriveDurationMin * 60 * 1000);
-  const etaFormatted = `${String(liveEtaDate.getHours()).padStart(2, '0')}:${String(
-    liveEtaDate.getMinutes()
-  ).padStart(2, '0')}`;
-
-  // Minute-level comparison for departure window and meeting punctuality
-  const currentMinuteStamp = Math.floor(currentTime.getTime() / 60000);
-  const [depHours, depMins] = (trip.departureTime || '00:00').split(':').map(Number);
-  const hasValidDep = !isNaN(depHours) && !isNaN(depMins);
-  const departureDate = new Date(currentTime);
-  if (hasValidDep) {
-    departureDate.setHours(depHours, depMins, 0, 0);
-  }
-  const minutesUntilDeparture = hasValidDep
-    ? Math.floor(departureDate.getTime() / 60000) - currentMinuteStamp
-    : 0;
-
-  // Compare ETA against scheduled meeting time
-  const [schedHours, schedMins] = (trip.scheduledTime || '00:00').split(':').map(Number);
-  const hasValidSched = !isNaN(schedHours) && !isNaN(schedMins);
-  const meetingDate = new Date(currentTime);
-  if (hasValidSched) {
-    meetingDate.setHours(schedHours, schedMins, 0, 0);
-    // Handle midnight-crossing trips (e.g. departure 23:50, meeting 00:15)
-    if (hasValidDep && schedHours * 60 + schedMins < depHours * 60 + depMins) {
-      meetingDate.setDate(meetingDate.getDate() + 1);
-    }
-  }
-
-  const etaMinuteStamp = Math.floor(liveEtaDate.getTime() / 60000);
-  const meetingMinuteStamp = Math.floor(meetingDate.getTime() / 60000);
-
-  // Late badge if ETA is strictly after meeting time
-  const isLateByEta = hasValidSched && etaMinuteStamp > meetingMinuteStamp;
-  // User is late for departure if departure time has passed OR ETA already exceeds meeting time
-  const isUserLate = minutesUntilDeparture < 0 || isLateByEta;
-  const isDelayRisk = trafficOffsetMin > 8;
+  const {
+    trafficOffsetMin: computedOffset,
+    liveDriveDurationMin,
+    etaStr: etaFormatted,
+    delayMin,
+    minutesUntilDeparture,
+    isLateByEta,
+    isUserLate,
+  } = computeTripLiveEta(trip, currentTime);
+  const isDelayRisk = computedOffset > 8 || trafficOffsetMin > 8;
 
   return (
     <div className="relative overflow-hidden p-4 sm:p-5 rounded-3xl bg-gradient-to-br from-white via-white to-sky-50/50 dark:from-[#10192A] dark:via-[#10192A] dark:to-[#0A1220] border border-[#E1E6F0] dark:border-[#243248] shadow-sm space-y-3.5 select-none transition-all">
@@ -239,14 +209,16 @@ export const ArrivalPredictionWidget: React.FC<ArrivalPredictionWidgetProps> = (
         </div>
       </div>
 
-      {/* Traffic Warning Alert & Quick Voice Action if Delayed or Late */}
+      {/* Traffic Warning Alert & Quick Aviso IA Action if Delayed or Late */}
       {(isDelayRisk || isLateByEta) && onOpenVoiceHUD && (
         <div className="p-2.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-rose-700 dark:text-rose-400 text-xs font-semibold min-w-0 flex-1">
             <AlertTriangle size={15} className="shrink-0" />
             <span className="break-words leading-snug">
               {isLateByEta
-                ? (isEn ? 'ETA is past scheduled meeting time.' : 'ETA ultrapassa a hora da reunião.')
+                ? (isEn
+                    ? `ETA (+${delayMin}m) is past scheduled meeting time.`
+                    : `ETA (+${delayMin}m) ultrapassa a hora da reunião.`)
                 : (isEn ? 'Heavy traffic corridor detected.' : 'Congestionamento severo no corredor.')}
             </span>
           </div>
@@ -255,9 +227,71 @@ export const ArrivalPredictionWidget: React.FC<ArrivalPredictionWidgetProps> = (
             onClick={() => onOpenVoiceHUD(trip)}
             className="px-2.5 py-1 rounded-xl bg-[#FF6B57] text-white font-headline text-xs font-bold flex items-center gap-1 shadow-sm shrink-0 whitespace-nowrap active:scale-95 transition-all"
           >
-            <Mic size={12} />
-            <span>{isEn ? 'Voice Alert' : 'Aviso IA'}</span>
+            <Mail size={12} />
+            <span>{isEn ? 'AI Warning' : 'Aviso IA'}</span>
           </button>
+        </div>
+      )}
+
+      {/* Gmail Status Banner: Sent Time, Auto Armed, or Error */}
+      {(trip.lastEmailSentAt || trip.lastEmailError || trip.autoAiWarningEnabled) && (
+        <div className="space-y-1.5">
+          {trip.lastEmailError && (
+            <div className="p-2.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300">
+              <div className="flex items-start gap-1.5 min-w-0 flex-1">
+                <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                <span className="font-mono-telemetry text-[11px] break-words min-w-0">
+                  {trip.lastEmailError}
+                </span>
+              </div>
+              {onOpenVoiceHUD && (
+                <button
+                  type="button"
+                  onClick={() => onOpenVoiceHUD(trip)}
+                  className="px-2 py-0.5 rounded-lg bg-rose-600 text-white font-mono-telemetry text-[10px] font-bold shrink-0 whitespace-nowrap"
+                >
+                  {isEn ? 'Fix' : 'Resolver'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {trip.lastEmailSentAt && (
+            <div className="p-2.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex flex-wrap items-center justify-between gap-2 text-xs font-mono-telemetry text-emerald-700 dark:text-emerald-300">
+              <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                <CheckCircle2 size={14} className="shrink-0" />
+                <span className="font-bold break-words">
+                  Email enviado às {trip.lastEmailSentAt}
+                </span>
+              </div>
+              {trip.lastNotifiedDelayMin !== undefined && (
+                <span className="text-[10px] opacity-80 whitespace-nowrap shrink-0">
+                  +{trip.lastNotifiedDelayMin} min
+                  {trip.lastEmailRecipientCount ? ` · ${trip.lastEmailRecipientCount} dest.` : ''}
+                </span>
+              )}
+            </div>
+          )}
+
+          {trip.autoAiWarningEnabled && !trip.lastEmailSentAt && !trip.lastEmailError && (
+            <div className="px-3 py-1.5 rounded-xl bg-sky-50/90 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 flex items-center justify-between gap-2 text-[11px] font-mono-telemetry text-[#0284C7] dark:text-[#38BDF8]">
+              <span className="flex items-center gap-1.5 min-w-0 truncate">
+                <Mail size={12} className="shrink-0" />
+                <span className="truncate">
+                  {isEn ? 'Gmail AI Warning armed (automatic)' : 'Aviso IA Gmail ativo (envio automático)'}
+                </span>
+              </span>
+              {onOpenVoiceHUD && (
+                <button
+                  type="button"
+                  onClick={() => onOpenVoiceHUD(trip)}
+                  className="underline font-bold shrink-0 whitespace-nowrap"
+                >
+                  {isEn ? 'Manage' : 'Gerir'}
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

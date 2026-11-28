@@ -42,14 +42,22 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({
     setSelectedChip(chip);
   };
 
+  const normalizedQuery = query.trim().toLowerCase();
   const filteredResults = trips.filter((trip) => {
     const matchesText =
-      trip.title.toLowerCase().includes(query.toLowerCase()) ||
-      trip.clientName.toLowerCase().includes(query.toLowerCase()) ||
-      trip.destinationAddress.toLowerCase().includes(query.toLowerCase()) ||
-      (trip.notes && trip.notes.toLowerCase().includes(query.toLowerCase()));
+      !normalizedQuery ||
+      trip.title.toLowerCase().includes(normalizedQuery) ||
+      trip.clientName.toLowerCase().includes(normalizedQuery) ||
+      trip.destinationAddress.toLowerCase().includes(normalizedQuery) ||
+      (trip.notes && trip.notes.toLowerCase().includes(normalizedQuery)) ||
+      trip.attendees.some(
+        (a) =>
+          (a.nickname || '').toLowerCase().includes(normalizedQuery) ||
+          a.name.toLowerCase().includes(normalizedQuery) ||
+          a.email.toLowerCase().includes(normalizedQuery)
+      );
 
-    if (!matchesText && query.trim() !== '') return false;
+    if (!matchesText) return false;
 
     if (selectedChip === 'traffic') {
       return trip.trafficCondition === 'heavy' || trip.trafficCondition === 'incident';

@@ -7,6 +7,7 @@ export type AppLanguage = 'pt' | 'en';
 
 export interface TripAttendee {
   name: string;
+  nickname?: string;
   role: string;
   email: string;
   phone?: string;
@@ -36,6 +37,11 @@ export interface TripEvent {
   transitMode: 'car' | 'metro' | 'motorcycle';
   distanceKm: number;
   delayOffsetMin?: number;
+  autoAiWarningEnabled?: boolean;
+  lastEmailSentAt?: string;
+  lastNotifiedDelayMin?: number;
+  lastEmailError?: string;
+  lastEmailRecipientCount?: number;
 }
 
 export interface NotificationItem {

@@ -22,9 +22,11 @@ import {
   Mic,
   Gauge,
   Compass,
+  Mail,
 } from 'lucide-react';
 import { translations } from '../i18n';
 import { formatDuration } from '../utils/formatTime';
+import { computeTripLiveEta } from '../utils/etaCalculator';
 
 interface LiveMapScreenProps {
   trips: TripEvent[];
@@ -121,6 +123,48 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
 
   // Parse scheduled time and calculate real-time punctuality
   const calculatePunctuality = () => {
+    if (activeTrip) {
+      const live = computeTripLiveEta(activeTrip, currentTime);
+      const diffMin = -live.delayMin;
+      if (live.isLateByEta) {
+        return {
+          status: 'late' as const,
+          label: isEn ? 'LATE' : 'ATRASADO',
+          color: 'rose',
+          etaStr: live.etaStr,
+          diffMin,
+          minutesLeftToSched: -live.delayMin,
+          desc: isEn
+            ? `ETA ${live.etaStr} (${live.delayMin}m after scheduled meeting)`
+            : `ETA às ${live.etaStr} (${live.delayMin}m após o início da reunião)`,
+        };
+      }
+      if (diffMin >= smartBuffer) {
+        return {
+          status: 'early' as const,
+          label: isEn ? 'SAFE MARGIN' : 'COM FOLGA',
+          color: 'emerald',
+          etaStr: live.etaStr,
+          diffMin,
+          minutesLeftToSched: diffMin,
+          desc: isEn
+            ? `Arrival at ${live.etaStr} (+${diffMin}m protected safety buffer)`
+            : `Chegada às ${live.etaStr} (+${diffMin}m de margem protegida)`,
+        };
+      }
+      return {
+        status: 'on-time' as const,
+        label: isEn ? 'ON TIME' : 'NO HORÁRIO',
+        color: 'sky',
+        etaStr: live.etaStr,
+        diffMin,
+        minutesLeftToSched: diffMin,
+        desc: isEn
+          ? `Arrival at ${live.etaStr} (Within scheduled departure window)`
+          : `Chegada às ${live.etaStr} (Dentro da janela de partida)`,
+      };
+    }
+
     const [schedH, schedM] = scheduledTimeStr.split(':').map(Number);
     if (isNaN(schedH) || isNaN(schedM)) {
       return {
@@ -136,12 +180,10 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
     const scheduledDate = new Date(currentTime);
     scheduledDate.setHours(schedH, schedM, 0, 0);
 
-    // If scheduled time already passed for today, assume next cycle
     if (scheduledDate.getTime() < currentTime.getTime() - 2 * 60 * 60 * 1000) {
       scheduledDate.setDate(scheduledDate.getDate() + 1);
     }
 
-    // ETA = currentTime + travelTimeMin
     const etaDate = new Date(currentTime.getTime() + currentTravelTimeMin * 60 * 1000);
     const diffMs = scheduledDate.getTime() - etaDate.getTime();
     const diffMin = Math.round(diffMs / (60 * 1000));
@@ -150,11 +192,9 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
     const etaM = String(etaDate.getMinutes()).padStart(2, '0');
     const etaStr = `${etaH}:${etaM}`;
 
-    // Minutes left until scheduled time
     const minutesLeftToSched = Math.round((scheduledDate.getTime() - currentTime.getTime()) / (60 * 1000));
 
     if (diffMin < 0) {
-      // Late: ETA is after scheduled meeting time!
       const lateBy = Math.abs(diffMin);
       return {
         status: 'late' as const,
@@ -168,7 +208,6 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
           : `ETA às ${etaStr} (${lateBy}m após o início da reunião)`,
       };
     } else if (diffMin >= smartBuffer) {
-      // With safety margin / early
       return {
         status: 'early' as const,
         label: isEn ? 'SAFE MARGIN' : 'COM FOLGA',
@@ -181,7 +220,6 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
           : `Chegada às ${etaStr} (+${diffMin}m de margem protegida)`,
       };
     } else {
-      // On time
       return {
         status: 'on-time' as const,
         label: isEn ? 'ON TIME' : 'NO HORÁRIO',
@@ -426,6 +464,29 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
           </div>
         </div>
 
+        {/* GMAIL LATE WARNING STATUS BANNER */}
+        {activeTrip && (activeTrip.lastEmailSentAt || activeTrip.lastEmailError) && (
+          <div className="space-y-1.5">
+            {activeTrip.lastEmailSentAt && (
+              <div className="p-2.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-mono-telemetry text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+                <CheckCircle2 size={14} className="shrink-0" />
+                <span>
+                  Email enviado às {activeTrip.lastEmailSentAt}
+                  {activeTrip.lastNotifiedDelayMin !== undefined
+                    ? ` (+${activeTrip.lastNotifiedDelayMin}m)`
+                    : ''}
+                </span>
+              </div>
+            )}
+            {activeTrip.lastEmailError && (
+              <div className="p-2.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-mono-telemetry text-rose-700 dark:text-rose-300 flex items-start gap-2">
+                <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                <span className="break-words min-w-0">{activeTrip.lastEmailError}</span>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* ACTION BUTTONS */}
         <div className="flex flex-wrap gap-2 pt-1">
           {activeTrip ? (
@@ -443,7 +504,7 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
                 variant="urgent"
                 size="sm"
                 className="flex-1 min-w-[125px]"
-                icon={<Mic size={14} />}
+                icon={<Mail size={14} />}
                 onClick={() => onOpenVoiceHUD(activeTrip)}
               >
                 {t.voiceAlert}

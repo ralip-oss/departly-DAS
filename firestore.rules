@@ -94,6 +94,8 @@ service cloud.firestore {
         'scheduledTime', 'durationMin', 'travelTimeMin', 'smartBufferMin', 'departureTime',
         'trafficCondition', 'status', 'notes', 'calendarSource',
         'calendarBlockInjected', 'transitMode', 'distanceKm', 'delayOffsetMin',
+        'autoAiWarningEnabled', 'lastEmailSentAt', 'lastNotifiedDelayMin',
+        'lastEmailError', 'lastEmailRecipientCount',
         'createdAt', 'updatedAt'
       ])
       && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
@@ -120,6 +122,11 @@ service cloud.firestore {
       && data.transitMode in ['car', 'metro', 'motorcycle']
       && data.distanceKm is number && data.distanceKm >= 0 && data.distanceKm <= 10000
       && (!('delayOffsetMin' in data) || (data.delayOffsetMin is number && data.delayOffsetMin >= 0 && data.delayOffsetMin <= 600))
+      && (!('autoAiWarningEnabled' in data) || data.autoAiWarningEnabled is bool)
+      && (!('lastEmailSentAt' in data) || (data.lastEmailSentAt is string && data.lastEmailSentAt.size() <= 16))
+      && (!('lastNotifiedDelayMin' in data) || (data.lastNotifiedDelayMin is number && data.lastNotifiedDelayMin >= 0 && data.lastNotifiedDelayMin <= 1440))
+      && (!('lastEmailError' in data) || (data.lastEmailError is string && data.lastEmailError.size() <= 300))
+      && (!('lastEmailRecipientCount' in data) || (data.lastEmailRecipientCount is number && data.lastEmailRecipientCount >= 0 && data.lastEmailRecipientCount <= 20))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -196,12 +203,17 @@ service cloud.firestore {
             (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
             (incoming().diff(existing()).affectedKeys().hasOnly(['smartBufferMin', 'departureTime', 'updatedAt'])) ||
             (incoming().diff(existing()).affectedKeys().hasOnly(['trafficCondition', 'delayOffsetMin', 'notes', 'updatedAt'])) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['attendees', 'updatedAt'])) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['autoAiWarningEnabled', 'updatedAt'])) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['lastEmailSentAt', 'lastNotifiedDelayMin', 'lastEmailError', 'lastEmailRecipientCount', 'updatedAt'])) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['lastEmailError', 'updatedAt'])) ||
             (incoming().diff(existing()).affectedKeys().hasOnly([
               'title', 'clientName', 'clientCompany', 'attendees',
               'originAddress', 'destinationAddress', 'originCoordinates', 'destinationCoordinates',
               'scheduledTime', 'durationMin', 'travelTimeMin', 'smartBufferMin', 'departureTime',
               'trafficCondition', 'status', 'notes', 'calendarBlockInjected', 'transitMode',
-              'distanceKm', 'delayOffsetMin', 'updatedAt'
+              'distanceKm', 'delayOffsetMin', 'autoAiWarningEnabled', 'lastEmailSentAt',
+              'lastNotifiedDelayMin', 'lastEmailError', 'lastEmailRecipientCount', 'updatedAt'
             ]))
           );
         allow delete: if isSignedIn() && isOwner(userId) && isValidId(userId) && isValidId(tripId);

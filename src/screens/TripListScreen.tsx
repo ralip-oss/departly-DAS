@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   Compass,
   Trash2,
+  Mail,
 } from 'lucide-react';
 import { Button, FilterChip } from '../components/UIComponents';
 import { AppLanguage } from '../types';
@@ -46,11 +47,19 @@ export const TripListScreen: React.FC<TripListScreenProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [tripToDelete, setTripToDelete] = useState<string | null>(null);
 
+  const q = searchQuery.trim().toLowerCase();
   const filteredTrips = trips.filter((trip) => {
     const matchesSearch =
-      trip.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      trip.clientName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      trip.destinationAddress.toLowerCase().includes(searchQuery.toLowerCase());
+      !q ||
+      trip.title.toLowerCase().includes(q) ||
+      trip.clientName.toLowerCase().includes(q) ||
+      trip.destinationAddress.toLowerCase().includes(q) ||
+      trip.attendees.some(
+        (a) =>
+          (a.nickname || '').toLowerCase().includes(q) ||
+          a.name.toLowerCase().includes(q) ||
+          a.email.toLowerCase().includes(q)
+      );
 
     if (!matchesSearch) return false;
     if (activeFilter === 'upcoming') return trip.status === 'upcoming';
@@ -218,7 +227,39 @@ export const TripListScreen: React.FC<TripListScreenProps> = ({
                         <span className="break-words">{language === 'en' ? 'Client' : 'Cliente'}: {trip.clientName}</span>
                         <span>·</span>
                         <span className="whitespace-nowrap">+{formatDuration(trip.smartBufferMin)} {t.margin}</span>
+                        {trip.attendees.filter((a) => a.email).length > 0 && (
+                          <>
+                            <span>·</span>
+                            <span className="whitespace-nowrap">
+                              {trip.attendees.filter((a) => a.email).length}{' '}
+                              {language === 'en' ? 'email(s)' : 'dest.'}
+                            </span>
+                          </>
+                        )}
                       </div>
+
+                      {(trip.lastEmailSentAt || trip.lastEmailError || trip.autoAiWarningEnabled) && (
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                          {trip.lastEmailSentAt && (
+                            <span className="px-2 py-0.5 rounded-full font-mono-telemetry text-[10px] bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-semibold inline-flex items-center gap-1">
+                              <CheckCircle2 size={10} className="shrink-0" />
+                              Email enviado às {trip.lastEmailSentAt}
+                            </span>
+                          )}
+                          {trip.lastEmailError && (
+                            <span className="px-2 py-0.5 rounded-full font-mono-telemetry text-[10px] bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 font-semibold inline-flex items-center gap-1 max-w-full truncate">
+                              <AlertTriangle size={10} className="shrink-0" />
+                              <span className="truncate">{trip.lastEmailError}</span>
+                            </span>
+                          )}
+                          {trip.autoAiWarningEnabled && !trip.lastEmailSentAt && !trip.lastEmailError && (
+                            <span className="px-2 py-0.5 rounded-full font-mono-telemetry text-[10px] bg-sky-50 dark:bg-sky-950/60 text-[#0284C7] dark:text-[#38BDF8] border border-sky-200 dark:border-sky-800 font-semibold inline-flex items-center gap-1">
+                              <Mail size={10} className="shrink-0" />
+                              Aviso IA Auto
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
 

@@ -8,6 +8,7 @@ import { APIProvider } from '@vis.gl/react-google-maps';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
   TripEvent,
+  TripAttendee,
   UserProfile,
   TimeOfDay,
   NotificationItem,
@@ -22,6 +23,7 @@ import {
 import {
   auth,
   deleteTripFromFirestore,
+  ensureUserProfileForGoogleUser,
   loadUserProfileFromFirestore,
   logoutFirebaseUser,
   saveTripToFirestore,
@@ -29,6 +31,17 @@ import {
   updateTripFieldsInFirestore,
   updateUserProfileInFirestore,
 } from './firebase';
+import {
+  initGmailAuth,
+  connectGmailWithGoogle,
+  clearGmailAccessToken,
+  getGmailAccessToken,
+  getConnectedGmailEmail,
+  extractValidRecipients,
+  canSendLateWarningForTrip,
+  sendGmailLateWarning,
+} from './services/gmailService';
+import { computeTripLiveEta } from './utils/etaCalculator';
 import { SplashScreen } from './screens/SplashScreen';
 import { AuthScreen } from './screens/AuthScreen';
 import { OnboardingScreen } from './screens/OnboardingScreen';
@@ -95,10 +108,33 @@ export default function App() {
   // Maps Quota Exceeded flag (Client-Side Quota Defense)
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
 
+  // Gmail OAuth in-memory state (access token itself never leaves gmailService.ts memory)
+  const [gmailConnectedEmail, setGmailConnectedEmail] = useState<string | null>(() =>
+    getConnectedGmailEmail()
+  );
+  const [gmailConnecting, setGmailConnecting] = useState(false);
+  const [gmailError, setGmailError] = useState<string | null>(null);
+  const sendingTripsRef = useRef<Set<string>>(new Set());
+  const autoAttemptedDelayRef = useRef<Map<string, number>>(new Map());
+  const authUidRef = useRef<string | null>(authUid);
+  authUidRef.current = authUid;
+
   useEffect(() => {
     const handleQuotaExceeded = () => setMapsQuotaExceeded(true);
     window.addEventListener('gmp-quota-exceeded', handleQuotaExceeded);
     return () => window.removeEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+  }, []);
+
+  useEffect(() => {
+    const unsubscribeGmail = initGmailAuth(
+      () => {
+        setGmailConnectedEmail(getConnectedGmailEmail());
+      },
+      () => {
+        setGmailConnectedEmail(null);
+      }
+    );
+    return () => unsubscribeGmail();
   }, []);
 
   // Listen to Firebase Authentication state & load persisted profile
@@ -139,6 +175,8 @@ export default function App() {
 
   // Real life live clock updating every second
   const [currentTime, setCurrentTime] = useState(new Date());
+  const currentTimeRef = useRef<Date>(currentTime);
+  currentTimeRef.current = currentTime;
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -365,30 +403,278 @@ export default function App() {
     );
   };
 
-  // Handler: Voice AI Dispatch completed
-  const handleVoiceDispatchSuccess = (
-    tripId: string,
-    delayMin: number,
-    message: string
-  ) => {
-    const target = trips.find((t) => t.id === tripId);
-    const newNotif: NotificationItem = {
-      id: `notif-${Date.now()}`,
-      timestamp: 'Agora',
-      dateGroup: 'Hoje',
-      title: `Aviso IA Enviado a ${target?.clientName || 'Cliente'}`,
-      message: `E-mail de atraso contextualizado (+${delayMin}m) transmitido com nova chegada às 14:44. Imagem profissional preservada.`,
-      type: 'info',
-      read: false,
-    };
-    setNotifications((prev) => [newNotif, ...prev]);
+  // Handler: Connect Google account for Gmail sending (strictly in-memory access token)
+  const handleConnectGmail = async () => {
+    setGmailConnecting(true);
+    setGmailError(null);
+    try {
+      const { user, gmailAddress } = await connectGmailWithGoogle();
+      const ensuredProfile = await ensureUserProfileForGoogleUser(user, profile);
+      setAuthUid(user.uid);
+      setProfile((prev) => ({
+        ...prev,
+        ...ensuredProfile,
+        uid: user.uid,
+        email: ensuredProfile.email || gmailAddress || prev.email,
+      }));
+      setGmailConnectedEmail(gmailAddress);
+      autoAttemptedDelayRef.current.clear();
 
-    addToast(
-      'Aviso de Atraso Enviado com Sucesso',
-      `O cliente ${target?.clientName || ''} foi notificado da nova estimativa de chegada.`,
-      'success'
-    );
+      setTrips((prev) =>
+        prev.map((tr) =>
+          tr.lastEmailError && tr.lastEmailError.includes('Google')
+            ? { ...tr, lastEmailError: '' }
+            : tr
+        )
+      );
+
+      addToast(
+        profile.language === 'en' ? 'Gmail Connected' : 'Gmail Ligado',
+        profile.language === 'en'
+          ? `Ready to send warnings from ${gmailAddress}.`
+          : `Pronto para enviar avisos através de ${gmailAddress}.`,
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setGmailError(msg);
+      throw err;
+    } finally {
+      setGmailConnecting(false);
+    }
   };
+
+  const handleDisconnectGmail = () => {
+    clearGmailAccessToken();
+    setGmailConnectedEmail(null);
+    setGmailError(null);
+  };
+
+  // Handler: Update recipients/attendees (including nicknames) for a trip
+  const handleUpdateAttendees = (tripId: string, attendees: TripAttendee[]) => {
+    const firstLabel = attendees[0]?.nickname || attendees[0]?.name;
+    const hasEmails = extractValidRecipients(attendees).length > 0;
+    if (hasEmails) {
+      autoAttemptedDelayRef.current.delete(tripId);
+    }
+
+    setTrips((prev) =>
+      prev.map((tr) =>
+        tr.id === tripId
+          ? {
+              ...tr,
+              attendees,
+              clientName: firstLabel || tr.clientName,
+              ...(hasEmails && tr.lastEmailError?.includes('destinatário')
+                ? { lastEmailError: '' }
+                : {}),
+            }
+          : tr
+      )
+    );
+
+    if (authUid) {
+      updateTripFieldsInFirestore(authUid, tripId, {
+        attendees,
+        ...(firstLabel ? { clientName: firstLabel } : {}),
+        ...(hasEmails ? { lastEmailError: '' } : {}),
+      }).catch(console.error);
+    }
+  };
+
+  // Handler: Toggle automatic Aviso IA sending for a trip
+  const handleToggleAutoAiWarning = (tripId: string, enabled: boolean) => {
+    autoAttemptedDelayRef.current.delete(tripId);
+    setTrips((prev) =>
+      prev.map((tr) =>
+        tr.id === tripId
+          ? {
+              ...tr,
+              autoAiWarningEnabled: enabled,
+              lastEmailError: '',
+            }
+          : tr
+      )
+    );
+
+    if (authUid) {
+      updateTripFieldsInFirestore(authUid, tripId, {
+        autoAiWarningEnabled: enabled,
+        lastEmailError: '',
+      }).catch(console.error);
+    }
+  };
+
+  // Core Gmail late warning dispatcher (called after explicit user confirmation or when user has armed Auto Aviso IA)
+  const executeTripLateWarning = async (params: {
+    trip: TripEvent;
+    customSubject?: string;
+    customBody?: string;
+    enableAutoWarning?: boolean;
+  }) => {
+    const { trip, customSubject, customBody, enableAutoWarning } = params;
+    if (sendingTripsRef.current.has(trip.id)) {
+      throw new Error('Envio em curso para esta viagem.');
+    }
+
+    sendingTripsRef.current.add(trip.id);
+    const now = currentTimeRef.current;
+    const { etaStr, delayMin } = computeTripLiveEta(trip, now);
+
+    try {
+      if (enableAutoWarning !== undefined && enableAutoWarning !== trip.autoAiWarningEnabled) {
+        setTrips((prev) =>
+          prev.map((tr) =>
+            tr.id === trip.id ? { ...tr, autoAiWarningEnabled: enableAutoWarning } : tr
+          )
+        );
+        if (authUidRef.current) {
+          updateTripFieldsInFirestore(authUidRef.current, trip.id, {
+            autoAiWarningEnabled: enableAutoWarning,
+          }).catch(console.error);
+        }
+      }
+
+      const result = await sendGmailLateWarning({
+        trip,
+        etaStr,
+        delayMin,
+        senderName: profile.name,
+        currentTime: now,
+        customSubject,
+        customBody,
+      });
+
+      autoAttemptedDelayRef.current.delete(trip.id);
+
+      setTrips((prev) =>
+        prev.map((tr) =>
+          tr.id === trip.id
+            ? {
+                ...tr,
+                lastEmailSentAt: result.sentAt,
+                lastNotifiedDelayMin: result.delayMin,
+                lastEmailError: '',
+                lastEmailRecipientCount: result.recipientCount,
+              }
+            : tr
+        )
+      );
+
+      if (authUidRef.current) {
+        updateTripFieldsInFirestore(authUidRef.current, trip.id, {
+          lastEmailSentAt: result.sentAt,
+          lastNotifiedDelayMin: result.delayMin,
+          lastEmailError: '',
+          lastEmailRecipientCount: result.recipientCount,
+        }).catch(console.error);
+      }
+
+      const newNotif: NotificationItem = {
+        id: `notif-${Date.now()}`,
+        timestamp: result.sentAt,
+        dateGroup: 'Hoje',
+        title: `Email enviado às ${result.sentAt}`,
+        message: `Aviso de atraso (+${result.delayMin} min, ETA às ${etaStr}) enviado via Gmail para ${result.recipientCount} destinatário(s) de "${trip.title}".`,
+        type: 'info',
+        read: false,
+        tripId: trip.id,
+      };
+      setNotifications((prev) => [newNotif, ...prev]);
+
+      addToast(
+        `Email enviado às ${result.sentAt}`,
+        `Aviso de atraso (+${result.delayMin} min) enviado para ${result.recipientCount} destinatário(s).`,
+        'success'
+      );
+
+      return {
+        sentAt: result.sentAt,
+        delayMin: result.delayMin,
+        recipientCount: result.recipientCount,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setGmailConnectedEmail(getConnectedGmailEmail());
+      autoAttemptedDelayRef.current.set(trip.id, delayMin);
+
+      setTrips((prev) =>
+        prev.map((tr) => (tr.id === trip.id ? { ...tr, lastEmailError: msg } : tr))
+      );
+
+      if (authUidRef.current) {
+        updateTripFieldsInFirestore(authUidRef.current, trip.id, {
+          lastEmailError: msg,
+        }).catch(console.error);
+      }
+
+      addToast(
+        profile.language === 'en' ? 'Failed to Send Gmail' : 'Erro ao enviar email Gmail',
+        msg,
+        'error'
+      );
+
+      throw err;
+    } finally {
+      sendingTripsRef.current.delete(trip.id);
+    }
+  };
+
+  // Automatic Aviso IA Watcher: sends once per trip when ETA passes meeting time,
+  // and re-sends an update only if delay grows by >= 10 minutes.
+  useEffect(() => {
+    for (const trip of trips) {
+      if (!trip.autoAiWarningEnabled || trip.status === 'completed') continue;
+
+      const { delayMin, isLateByEta } = computeTripLiveEta(trip, currentTime);
+      if (!isLateByEta) continue;
+
+      const check = canSendLateWarningForTrip(trip, delayMin);
+      if (!check.allowed) continue;
+
+      if (sendingTripsRef.current.has(trip.id)) continue;
+      if (autoAttemptedDelayRef.current.get(trip.id) === delayMin) continue;
+
+      const validRecipients = extractValidRecipients(trip.attendees);
+      if (validRecipients.length === 0) {
+        const errMsg = 'Aviso IA: adicione pelo menos um email de destinatário válido.';
+        autoAttemptedDelayRef.current.set(trip.id, delayMin);
+        if (trip.lastEmailError !== errMsg) {
+          setTrips((prev) =>
+            prev.map((tr) => (tr.id === trip.id ? { ...tr, lastEmailError: errMsg } : tr))
+          );
+          if (authUidRef.current) {
+            updateTripFieldsInFirestore(authUidRef.current, trip.id, {
+              lastEmailError: errMsg,
+            }).catch(console.error);
+          }
+        }
+        continue;
+      }
+
+      if (!getGmailAccessToken()) {
+        const errMsg =
+          'Sessão Gmail não ligada. Inicie sessão com o Google para enviar o Aviso IA.';
+        autoAttemptedDelayRef.current.set(trip.id, delayMin);
+        if (trip.lastEmailError !== errMsg) {
+          setTrips((prev) =>
+            prev.map((tr) => (tr.id === trip.id ? { ...tr, lastEmailError: errMsg } : tr))
+          );
+          if (authUidRef.current) {
+            updateTripFieldsInFirestore(authUidRef.current, trip.id, {
+              lastEmailError: errMsg,
+            }).catch(console.error);
+          }
+        }
+        continue;
+      }
+
+      void executeTripLateWarning({ trip }).catch(() => {
+        // Error state & toast handled inside executeTripLateWarning
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trips, currentTime, gmailConnectedEmail, profile.name]);
 
   // Stage 1: Splash Screen
   if (appStage === 'splash') {
@@ -618,6 +904,9 @@ export default function App() {
                       }
                     }}
                     onLogout={async () => {
+                      clearGmailAccessToken();
+                      setGmailConnectedEmail(null);
+                      setGmailError(null);
                       await logoutFirebaseUser().catch(console.error);
                       setAuthUid(null);
                       setProfile(INITIAL_USER_PROFILE);
@@ -628,6 +917,11 @@ export default function App() {
                     onChangeTimeOfDay={(tod) => setTimeOfDay(tod)}
                     onToggleDemoState={(st) => setDemoState(st)}
                     currentDemoState={demoState}
+                    gmailConnectedEmail={gmailConnectedEmail}
+                    onConnectGmail={handleConnectGmail}
+                    onDisconnectGmail={handleDisconnectGmail}
+                    gmailConnecting={gmailConnecting}
+                    gmailError={gmailError}
                   />
                 )}
 
@@ -653,17 +947,17 @@ export default function App() {
             )}
           </main>
 
-          {/* OVERLAY: VOICE AI DELAY DISPATCH HUD */}
-          <VoiceAIDispatchHUD
-            isOpen={isVoiceHUDOpen}
-            onClose={() => setIsVoiceHUDOpen(false)}
-            targetTrip={
-              voiceHUDTargetTrip ||
+          {/* OVERLAY: GMAIL AVISO IA LATE DISPATCH HUD */}
+          {(() => {
+            const resolvedHudTrip =
+              (voiceHUDTargetTrip
+                ? trips.find((tr) => tr.id === voiceHUDTargetTrip.id) || voiceHUDTargetTrip
+                : null) ||
               trips[0] || {
                 id: 'temp-trip',
                 title: profile.language === 'en' ? 'Upcoming Meeting' : 'Próxima Reunião Comercial',
                 clientName: profile.language === 'en' ? 'Client' : 'Cliente Convidado',
-                attendees: [{ name: 'Cliente', role: 'Cliente', email: 'cliente@empresa.pt' }],
+                attendees: [],
                 originAddress: profile.language === 'en' ? 'Departure Location' : 'Local de Partida',
                 destinationAddress: profile.language === 'en' ? 'Destination Address' : 'Local de Destino',
                 scheduledTime: '15:00',
@@ -671,16 +965,30 @@ export default function App() {
                 travelTimeMin: 20,
                 smartBufferMin: 12,
                 departureTime: '14:28',
-                trafficCondition: 'heavy',
-                status: 'upcoming',
+                trafficCondition: 'clear' as const,
+                status: 'upcoming' as const,
                 calendarSource: 'Google Calendar',
                 calendarBlockInjected: true,
-                transitMode: 'car',
+                transitMode: 'car' as const,
                 distanceKm: 8.5,
-              }
-            }
-            onDispatchSuccess={handleVoiceDispatchSuccess}
-          />
+              };
+
+            return (
+              <VoiceAIDispatchHUD
+                isOpen={isVoiceHUDOpen}
+                onClose={() => setIsVoiceHUDOpen(false)}
+                targetTrip={resolvedHudTrip}
+                currentTime={currentTime}
+                senderName={profile.name}
+                language={profile.language}
+                gmailConnectedEmail={gmailConnectedEmail}
+                onConnectGmail={handleConnectGmail}
+                onUpdateAttendees={handleUpdateAttendees}
+                onToggleAutoAiWarning={handleToggleAutoAiWarning}
+                onConfirmSendNow={executeTripLateWarning}
+              />
+            );
+          })()}
 
           {/* OVERLAY: TRIP DETAIL MODAL WITH GOOGLE MAPS */}
           <TripDetailModal
@@ -700,6 +1008,8 @@ export default function App() {
             }}
             onMarkDeparted={handleMarkDeparted}
             onUpdateBuffer={handleUpdateBuffer}
+            onUpdateAttendees={handleUpdateAttendees}
+            onToggleAutoAiWarning={handleToggleAutoAiWarning}
             onDeleteTrip={handleDeleteTrip}
             theme={resolvedTheme}
             language={profile.language}

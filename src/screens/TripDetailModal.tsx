@@ -1,7 +1,7 @@
 // Source: Google Maps Platform Code Assist
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { TripEvent, AppLanguage } from '../types';
+import { TripEvent, TripAttendee, AppLanguage } from '../types';
 import {
   X,
   MapPin,
@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { Button, BufferSlider, Toggle } from '../components/UIComponents';
 import { GoogleMapView } from '../components/GoogleMapView';
+import { RecipientManager } from '../components/RecipientManager';
 import { translations } from '../i18n';
 import { formatDuration } from '../utils/formatTime';
 
@@ -35,6 +36,8 @@ interface TripDetailModalProps {
   onOpenVoiceHUD: (trip: TripEvent) => void;
   onMarkDeparted: (tripId: string) => void;
   onUpdateBuffer: (tripId: string, newBuffer: number) => void;
+  onUpdateAttendees?: (tripId: string, attendees: TripAttendee[]) => void;
+  onToggleAutoAiWarning?: (tripId: string, enabled: boolean) => void;
   onDeleteTrip?: (tripId: string) => void;
   theme?: 'light' | 'dark';
   language?: AppLanguage;
@@ -47,6 +50,8 @@ export const TripDetailModal: React.FC<TripDetailModalProps> = ({
   onOpenVoiceHUD,
   onMarkDeparted,
   onUpdateBuffer,
+  onUpdateAttendees,
+  onToggleAutoAiWarning,
   onDeleteTrip,
   theme = 'light',
   language = 'pt',
@@ -403,44 +408,119 @@ export const TripDetailModal: React.FC<TripDetailModalProps> = ({
               />
             </div>
 
-            {/* Attendees and Contacts */}
+            {/* Gmail Aviso IA Auto-Warning Status & Toggle Card */}
+            <div className="p-3.5 sm:p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <Mail size={15} className="text-[#FF6B57] shrink-0" />
+                  <span className="font-mono-telemetry text-xs font-bold text-[#0F172A] dark:text-white uppercase tracking-wider truncate">
+                    {isEn ? 'Gmail AI Late Warning' : 'Aviso IA por Gmail'}
+                  </span>
+                </div>
+                {onToggleAutoAiWarning && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleAutoAiWarning(trip.id, !trip.autoAiWarningEnabled)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-mono-telemetry font-bold transition-all shrink-0 whitespace-nowrap ${
+                      trip.autoAiWarningEnabled
+                        ? 'bg-[#FF6B57] text-white shadow-sm'
+                        : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {trip.autoAiWarningEnabled
+                      ? isEn
+                        ? 'AUTO ACTIVE'
+                        : 'AUTO ATIVO'
+                      : isEn
+                      ? 'AUTO OFF'
+                      : 'AUTO INATIVO'}
+                  </button>
+                )}
+              </div>
+
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                {isEn
+                  ? 'Sends once per trip when ETA passes meeting time; sends update only if delay increases by ≥ 10 min.'
+                  : 'Envia 1 vez por viagem quando o ETA passa a hora da reunião. Só envia atualização se o atraso crescer ≥ 10 min.'}
+              </p>
+
+              {trip.lastEmailSentAt && (
+                <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-mono-telemetry text-emerald-700 dark:text-emerald-300 flex flex-wrap items-center gap-1.5">
+                  <CheckCircle2 size={14} className="shrink-0" />
+                  <span className="font-semibold">
+                    Email enviado às {trip.lastEmailSentAt}
+                  </span>
+                  {trip.lastNotifiedDelayMin !== undefined && (
+                    <span className="opacity-80">
+                      (+{trip.lastNotifiedDelayMin} min
+                      {trip.lastEmailRecipientCount ? ` · ${trip.lastEmailRecipientCount} dest.` : ''})
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {trip.lastEmailError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-mono-telemetry text-rose-700 dark:text-rose-300 flex items-start gap-1.5">
+                  <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                  <span className="break-words min-w-0">{trip.lastEmailError}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Attendees and Contacts (Editable multi-recipient manager with nicknames) */}
             <div className="space-y-3">
               <span className="font-mono-telemetry text-xs font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wider block">
                 {t.clientAttendeesTitle} ({trip.attendees.length})
               </span>
 
-              <div className="space-y-2">
-                {trip.attendees.map((attendee, idx) => (
-                  <div
-                    key={idx}
-                    className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-3 min-w-0 flex-1">
-                      <div className="w-10 h-10 shrink-0 rounded-full bg-[#E1F5FE] dark:bg-[#003852] text-[#0284C7] flex items-center justify-center font-bold text-sm">
-                        {attendee.name.charAt(0)}
+              {onUpdateAttendees ? (
+                <RecipientManager
+                  recipients={trip.attendees}
+                  onChange={(next) => onUpdateAttendees(trip.id, next)}
+                  language={language}
+                  compact
+                />
+              ) : (
+                <div className="space-y-2">
+                  {trip.attendees.map((attendee, idx) => (
+                    <div
+                      key={idx}
+                      className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <div className="w-10 h-10 shrink-0 rounded-full bg-[#E1F5FE] dark:bg-[#003852] text-[#0284C7] flex items-center justify-center font-bold text-sm">
+                          {(attendee.nickname || attendee.name).charAt(0)}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span className="font-headline font-bold text-sm text-[#0F172A] dark:text-white block truncate">
+                              {attendee.nickname || attendee.name}
+                            </span>
+                            {attendee.nickname && (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 text-[#0284C7] dark:text-[#38BDF8] font-mono-telemetry text-[9px] font-semibold">
+                                {attendee.nickname}
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-xs text-slate-400 block font-mono-telemetry break-all leading-snug">
+                            {attendee.role} · {attendee.email || (isEn ? 'No email' : 'Sem e-mail')}
+                          </span>
+                        </div>
                       </div>
-                      <div className="min-w-0 flex-1">
-                        <span className="font-headline font-bold text-sm text-[#0F172A] dark:text-white block truncate">
-                          {attendee.name}
-                        </span>
-                        <span className="text-xs text-slate-400 block font-mono-telemetry break-all leading-snug">
-                          {attendee.role} · {attendee.email}
-                        </span>
-                      </div>
-                    </div>
 
-                    {attendee.phone && (
-                      <a
-                        href={`tel:${attendee.phone}`}
-                        className="p-2 shrink-0 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-[#0284C7] transition-colors"
-                        title="Ligar"
-                      >
-                        <Phone size={16} />
-                      </a>
-                    )}
-                  </div>
-                ))}
-              </div>
+                      {attendee.phone && (
+                        <a
+                          href={`tel:${attendee.phone}`}
+                          className="p-2 shrink-0 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-[#0284C7] transition-colors"
+                          title="Ligar"
+                        >
+                          <Phone size={16} />
+                        </a>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Calendar Injected Block info */}
