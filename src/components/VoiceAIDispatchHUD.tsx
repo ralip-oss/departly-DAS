@@ -544,6 +544,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     const clientTimeout = setTimeout(() => controller.abort(), 26000);
 
     try {
+      const clientFallbackApiKey = (import.meta.env.VITE_GEMINI_API_KEY || '').trim();
       const response = await fetch('/api/voice-interpret', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -552,6 +553,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
           transcript: input.transcript,
           audioBase64: input.audioBase64,
           mimeType: input.mimeType,
+          ...(clientFallbackApiKey ? { apiKey: clientFallbackApiKey } : {}),
           language,
           trip: {
             title: targetTrip.title,

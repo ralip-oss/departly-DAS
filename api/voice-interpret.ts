@@ -21,6 +21,7 @@ interface VoiceInterpretRequest {
   transcript?: string;
   audioBase64?: string;
   mimeType?: string;
+  apiKey?: string;
   language: 'pt' | 'en';
   trip: VoiceInterpretTripContext;
 }
@@ -62,11 +63,14 @@ const ALLOWED_AUDIO_MIME_PREFIXES = [
 const TEXT_MODEL_TIMEOUT_MS = 7500;
 const FALLBACK_MODEL_TIMEOUT_MS = 9500;
 
-function sanitizeErrorMessage(raw: string): string {
-  return raw
+function sanitizeErrorMessage(raw: string, secretKey?: string): string {
+  let out = raw
     .replace(/AIza[0-9A-Za-z_-]+/g, '[REDACTED]')
-    .replace(/key=[^&\s]+/gi, 'key=[REDACTED]')
-    .slice(0, 240);
+    .replace(/key=[^&\s]+/gi, 'key=[REDACTED]');
+  if (secretKey && secretKey.length >= 6) {
+    out = out.split(secretKey).join('[REDACTED]');
+  }
+  return out.slice(0, 240);
 }
 
 function isTransientOrTimeoutError(err: unknown): boolean {
@@ -232,18 +236,37 @@ export default async function voiceInterpretHandler(req: ApiRequest, res: ApiRes
     return;
   }
 
-  const apiKey =
+  const serverApiKey =
     process.env.GEMINI_API_KEY?.trim() ||
     process.env.API_KEY?.trim() ||
     process.env.VITE_GEMINI_API_KEY?.trim() ||
     process.env.GOOGLE_API_KEY?.trim() ||
     '';
+
+  let requestApiKey = '';
+  if (!serverApiKey && typeof body.apiKey === 'string') {
+    const candidateKey = body.apiKey.trim();
+    if (candidateKey.length > 0) {
+      if (candidateKey.length < 10 || candidateKey.length > 256 || /\s/.test(candidateKey)) {
+        res.status(400).json({
+          code: 'INVALID_API_KEY',
+          error: isEn
+            ? 'Invalid fallback Gemini API key format.'
+            : 'Formato inválido para a chave de API Gemini alternativa.',
+        });
+        return;
+      }
+      requestApiKey = candidateKey;
+    }
+  }
+
+  const apiKey = serverApiKey || requestApiKey;
   if (!apiKey) {
     res.status(502).json({
       code: 'MISSING_GEMINI_API_KEY',
       error: isEn
-        ? 'GEMINI_API_KEY is not configured on the server.'
-        : 'A variável GEMINI_API_KEY não está configurada no servidor.',
+        ? 'Gemini API key is not configured. Set GEMINI_API_KEY (or API_KEY / VITE_GEMINI_API_KEY / GOOGLE_API_KEY) on the server.'
+        : 'A chave de API Gemini não está configurada. Defina GEMINI_API_KEY (ou API_KEY / VITE_GEMINI_API_KEY / GOOGLE_API_KEY) no servidor.',
     });
     return;
   }
@@ -447,7 +470,8 @@ ${hasTranscript ? `Transcrição captada pelo navegador:\n"${rawTranscript}"` : 
       parsed = await callModel('gemini-4-hydrogen', ThinkingLevel.LOW, TEXT_MODEL_TIMEOUT_MS);
     } catch (primaryErr) {
       const primaryMsg = sanitizeErrorMessage(
-        primaryErr instanceof Error ? primaryErr.message : String(primaryErr)
+        primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
+        apiKey
       );
       if (!isTransientOrTimeoutError(primaryErr)) {
         throw primaryErr;
@@ -542,7 +566,7 @@ ${hasTranscript ? `Transcrição captada pelo navegador:\n"${rawTranscript}"` : 
     res.status(200).json(result);
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
-    const safeMsg = sanitizeErrorMessage(rawMsg);
+    const safeMsg = sanitizeErrorMessage(rawMsg, apiKey);
     console.error('[api/voice-interpret] Gemini interpretation error:', safeMsg);
     if (rawMsg === 'MODEL_TIMEOUT' || rawMsg.toLowerCase().includes('abort')) {
       res.status(502).json({
