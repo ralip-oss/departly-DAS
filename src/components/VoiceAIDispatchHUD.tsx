@@ -78,6 +78,144 @@ function computeArrivalTime(
   return liveEtaStr;
 }
 
+const PT_EN_NUMBER_WORDS: Array<{ pattern: RegExp; minutes: number }> = [
+  { pattern: /\b(vinte\s+e\s+cinco|twenty[\s-]+five)\s*(?:min(?:uto)?s?|minutes?)\b/i, minutes: 25 },
+  { pattern: /\b(quarenta\s+e\s+cinco|forty[\s-]+five)\s*(?:min(?:uto)?s?|minutes?)\b/i, minutes: 45 },
+  { pattern: /\b(cinco|five)\s*(?:min(?:uto)?s?|minutes?)\b/i, minutes: 5 },
+  { pattern: /\b(dez|ten)\s*(?:min(?:uto)?s?|minutes?)\b/i, minutes: 10 },
+  { pattern: /\b(quinze|fifteen)\s*(?:min(?:uto)?s?|minutes?)\b/i, minutes: 15 },
+  { pattern: /\b(vinte|twenty)\s*(?:min(?:uto)?s?|minutes?)\b/i, minutes: 20 },
+  { pattern: /\b(trinta|thirty)\s*(?:min(?:uto)?s?|minutes?)\b/i, minutes: 30 },
+  { pattern: /\b(quarenta|forty)\s*(?:min(?:uto)?s?|minutes?)\b/i, minutes: 40 },
+  { pattern: /\b(cinquenta|fifty)\s*(?:min(?:uto)?s?|minutes?)\b/i, minutes: 50 },
+];
+
+function parseTypedTextLocally(
+  rawText: string,
+  isEn: boolean,
+  trip: {
+    title: string;
+    scheduledTime: string;
+    liveEtaStr: string;
+    recipients: TripAttendee[];
+    senderName: string;
+    voiceTone: UserProfile['voiceTone'];
+  }
+): VoiceInterpretResponse {
+  const trimmed = rawText.trim();
+  const lower = trimmed.toLowerCase();
+
+  let delayMin: number | null = null;
+
+  const hoursAndMinsMatch = lower.match(/\b(\d{1,2})\s*h(?:oras?)?\s*(?:e\s*)?(\d{1,2})\b/i);
+  const explicitMinMatch = lower.match(/\b(\d{1,3})\s*(?:min(?:uto)?s?|minutes?|mins?)\b/i);
+  const contextNumMatch = lower.match(
+    /\b(?:atras(?:o|ado|ada)|late(?:\s+by)?|delay(?:ed)?(?:\s+by)?)\s*(?:de|em|por|by)?\s*(\d{1,3})\b/i
+  );
+  const hoursMatch = lower.match(/\b(\d{1,2})\s*(?:horas?|hours?|hrs?)\b/i);
+
+  if (hoursAndMinsMatch) {
+    const h = Number(hoursAndMinsMatch[1]);
+    const m = Number(hoursAndMinsMatch[2]);
+    const total = h * 60 + m;
+    if (total > 0 && total <= 360) delayMin = total;
+  } else if (explicitMinMatch) {
+    const n = Number(explicitMinMatch[1]);
+    if (n > 0 && n <= 360) delayMin = n;
+  } else if (/\b(uma\s+hora\s+e\s+meia|one\s+and\s+a\s+half\s+hours?|an\s+hour\s+and\s+a\s+half)\b/i.test(lower)) {
+    delayMin = 90;
+  } else if (/\b(meia\s+hora|half\s+(?:an\s+)?hour)\b/i.test(lower)) {
+    delayMin = 30;
+  } else if (/\b(um\s+quarto\s+de\s+hora|(?:a\s+)?quarter\s+(?:of\s+an\s+)?hour)\b/i.test(lower)) {
+    delayMin = 15;
+  } else if (/\b(uma\s+hora|(?:an|one)\s+hour)\b/i.test(lower)) {
+    delayMin = 60;
+  } else if (hoursMatch) {
+    const h = Number(hoursMatch[1]);
+    if (h > 0 && h <= 6) delayMin = h * 60;
+  } else if (contextNumMatch) {
+    const n = Number(contextNumMatch[1]);
+    if (n > 0 && n <= 360) delayMin = n;
+  } else {
+    for (const entry of PT_EN_NUMBER_WORDS) {
+      if (entry.pattern.test(lower)) {
+        delayMin = entry.minutes;
+        break;
+      }
+    }
+  }
+
+  let reason: string | null = null;
+  if (/\b(acidente|accident|crash|collision|choque)\b/i.test(lower)) {
+    reason = 'acidente';
+  } else if (/\b(tr[âa]nsito|traffic|engarrafamento|congestionamento|jam)\b/i.test(lower)) {
+    reason = 'trânsito';
+  } else if (/\b(obras|roadworks?|construction)\b/i.test(lower)) {
+    reason = 'obras na via';
+  } else if (/\b(chuva|mau\s+tempo|temporal|weather|rain|storm)\b/i.test(lower)) {
+    reason = 'condições meteorológicas';
+  } else if (/\b(avaria|furo|breakdown|flat\s+tire)\b/i.test(lower)) {
+    reason = 'avaria no veículo';
+  } else if (/\b(greve|strike|comboio|metro|autocarro|train|bus)\b/i.test(lower)) {
+    reason = 'constrangimentos nos transportes';
+  } else if (/\b(estacionamento|parking)\b/i.test(lower)) {
+    reason = 'dificuldade de estacionamento';
+  }
+
+  const targetNicknames = trip.recipients
+    .map((r) => (r.nickname || r.name || '').trim())
+    .filter((label) => {
+      if (label.length < 2) return false;
+      const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`\\b${escaped}\\b`, 'i').test(trimmed);
+    });
+
+  const hasPositiveDelay = delayMin !== null && delayMin > 0;
+  const intent: VoiceInterpretIntent = hasPositiveDelay ? 'notify_delay' : 'unknown';
+  const confidence = hasPositiveDelay ? 0.8 : 0.35;
+  const clarification = hasPositiveDelay
+    ? null
+    : isEn
+    ? 'Could not detect how many minutes late you will arrive. Please try again and include the delay in minutes (e.g., "15 minutes late").'
+    : 'Não foi possível detetar quantos minutos de atraso terá. Tente novamente e indique os minutos de atraso (ex.: "15 minutos atrasado").';
+
+  const safeTitle = (trip.title || 'Reunião').trim();
+  const safeScheduled = (trip.scheduledTime || '00:00').trim();
+  const arrivalStr = computeArrivalTime(safeScheduled, delayMin, trip.liveEtaStr);
+  const safeSender =
+    trip.senderName && trip.senderName !== 'Guest Account' ? trip.senderName : 'Condutor';
+  const reasonClause = reason ? ` devido a ${reason}` : '';
+
+  const subject = `Aviso de atraso — ${safeTitle} (${safeScheduled})`;
+
+  let body: string;
+  if (trip.voiceTone === 'Direct & Concise') {
+    body = hasPositiveDelay
+      ? `Olá,\n\nInformo que chegarei com ${delayMin} minutos de atraso à reunião "${safeTitle}" (marcada para as ${safeScheduled})${reasonClause}. Nova hora prevista de chegada: ${arrivalStr}.\n\nCumprimentos,\n${safeSender}`
+      : `Olá,\n\nPrevê-se um atraso para a reunião "${safeTitle}" (marcada para as ${safeScheduled})${reasonClause}. Hora prevista de chegada: ${arrivalStr}.\n\nCumprimentos,\n${safeSender}`;
+  } else if (trip.voiceTone === 'Executive Formal') {
+    body = hasPositiveDelay
+      ? `Estimado(a) participante,\n\nVenho por este meio informar que, ${reason ? `devido a ${reason}, ` : ''}deverei chegar com um atraso de ${delayMin} minutos à reunião "${safeTitle}", agendada para as ${safeScheduled}. A nova hora prevista de chegada será às ${arrivalStr}.\n\nAgradeço desde já a compreensão.\n\nCom os melhores cumprimentos,\n${safeSender}`
+      : `Estimado(a) participante,\n\nVenho por este meio informar de um possível atraso para a reunião "${safeTitle}", agendada para as ${safeScheduled}${reasonClause}. A hora prevista de chegada é às ${arrivalStr}.\n\nCom os melhores cumprimentos,\n${safeSender}`;
+  } else {
+    body = hasPositiveDelay
+      ? `Olá,\n\nPeço desculpa pelo incómodo, mas vou chegar com ${delayMin} minutos de atraso à reunião "${safeTitle}", marcada para as ${safeScheduled}${reasonClause}.\n\nA nova hora prevista de chegada é às ${arrivalStr}. Obrigado pela compreensão.\n\nCom os melhores cumprimentos,\n${safeSender}`
+      : `Olá,\n\nPeço desculpa pelo incómodo, mas prevejo chegar com atraso à reunião "${safeTitle}", marcada para as ${safeScheduled}${reasonClause}.\n\nA hora prevista de chegada é às ${arrivalStr}. Obrigado pela compreensão.\n\nCom os melhores cumprimentos,\n${safeSender}`;
+  }
+
+  return {
+    transcript: trimmed,
+    intent,
+    delayMin,
+    reason,
+    targetNicknames,
+    confidence,
+    subject,
+    body,
+    clarification,
+  };
+}
+
 function getSpeechRecognitionCtor(): any {
   if (typeof window === 'undefined') return undefined;
   return (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
@@ -171,6 +309,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     !speechSupported && !mediaRecorderSupported
   );
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+  const [localFallbackNotice, setLocalFallbackNotice] = useState<string | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [noSpeechDetected, setNoSpeechDetected] = useState(false);
   const [silentAudioDetected, setSilentAudioDetected] = useState(false);
@@ -458,6 +597,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     setTypedText('');
     setShowTextFallback(!SpeechCtor && !hasRec);
     setCaptureNotice(null);
+    setLocalFallbackNotice(null);
     setCaptureError(null);
     setNoSpeechDetected(false);
     setSilentAudioDetected(false);
@@ -528,20 +668,97 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetTrip.attendees]);
 
+  const applyInterpretationResult = (
+    parsed: VoiceInterpretResponse,
+    fallbackTranscript?: string
+  ) => {
+    const finalTranscript = (parsed.transcript || fallbackTranscript || '').trim();
+
+    if (!finalTranscript) {
+      setStatus('idle');
+      setNoSpeechDetected(true);
+      setStep('voice');
+      return;
+    }
+
+    setTranscript(finalTranscript);
+    setVoiceIntent(parsed.intent || 'unknown');
+    setDelayMinutes(
+      typeof parsed.delayMin === 'number' && parsed.delayMin > 0
+        ? Math.round(parsed.delayMin)
+        : null
+    );
+    setReason(parsed.reason || null);
+    setConfidence(
+      typeof parsed.confidence === 'number' ? Math.min(1, Math.max(0, parsed.confidence)) : 0.5
+    );
+    setClarification(parsed.clarification || null);
+    setSubject(parsed.subject || '');
+    setBody(parsed.body || '');
+
+    const currentValid = extractValidRecipients(targetTrip.attendees);
+    if (Array.isArray(parsed.targetNicknames) && parsed.targetNicknames.length > 0) {
+      const needleSet = parsed.targetNicknames.map((n) => n.trim().toLowerCase());
+      const matched = currentValid.filter((r) => {
+        const nick = (r.nickname || '').trim().toLowerCase();
+        const name = (r.name || '').trim().toLowerCase();
+        return needleSet.some(
+          (needle) =>
+            (nick && (nick === needle || nick.includes(needle) || needle.includes(nick))) ||
+            (name && (name === needle || name.includes(needle) || needle.includes(name)))
+        );
+      });
+      setSelectedRecipientEmails(
+        matched.length > 0
+          ? matched.map((r) => r.email)
+          : currentValid.map((r) => r.email)
+      );
+    } else {
+      setSelectedRecipientEmails(currentValid.map((r) => r.email));
+    }
+
+    setStep('configure');
+    setStatus('preview');
+  };
+
+  const applyLocalTypedFallback = (rawText: string, missingKey: boolean) => {
+    const localParsed = parseTypedTextLocally(rawText, isEn, {
+      title: targetTrip.title,
+      scheduledTime: targetTrip.scheduledTime,
+      liveEtaStr,
+      recipients: targetTrip.attendees,
+      senderName: senderName && senderName !== 'Guest Account' ? senderName : 'Condutor',
+      voiceTone,
+    });
+    setLocalFallbackNotice(
+      missingKey
+        ? isEn
+          ? 'Local fallback parser used (server AI key missing). Please review the draft before sending.'
+          : 'Foi usada interpretação local do texto (chave de IA em falta no servidor). Reveja o rascunho antes de enviar.'
+        : isEn
+        ? 'Local fallback parser used (AI server unavailable). Please review the draft before sending.'
+        : 'Foi usada interpretação local do texto (servidor de IA indisponível). Reveja o rascunho antes de enviar.'
+    );
+    applyInterpretationResult(localParsed, rawText);
+  };
+
   const analyzeWithServer = async (input: {
     transcript?: string;
     audioBase64?: string;
     mimeType?: string;
+    allowLocalTextFallback?: boolean;
   }) => {
     if (!isOpenRef.current || !isMountedRef.current) return;
 
     setStatus('analyzing');
     setCaptureError(null);
+    setLocalFallbackNotice(null);
     setNoSpeechDetected(false);
 
     const controller = new AbortController();
     analyzeAbortRef.current = controller;
     const clientTimeout = setTimeout(() => controller.abort(), 26000);
+    let missingApiKeyFailure = false;
 
     try {
       const clientFallbackApiKey = (import.meta.env.VITE_GEMINI_API_KEY || '').trim();
@@ -588,19 +805,20 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
           rawPreview: rawText.slice(0, 500),
         });
 
+        if (payload?.code === 'MISSING_GEMINI_API_KEY') {
+          missingApiKeyFailure = true;
+          throw new Error(
+            isEn
+              ? `Server AI key (GEMINI_API_KEY) is missing on the server (HTTP ${response.status}).`
+              : `A chave de IA (GEMINI_API_KEY) falta no servidor (HTTP ${response.status}).`
+          );
+        }
+
         if (response.status === 404) {
           throw new Error(
             isEn
               ? 'Voice backend (/api/voice-interpret) was not found (HTTP 404). Make sure the API serverless route is deployed.'
               : 'O endpoint de voz (/api/voice-interpret) não foi encontrado (HTTP 404). Verifique se a rota serverless da API está publicada.'
-          );
-        }
-
-        if (payload?.code === 'MISSING_GEMINI_API_KEY') {
-          throw new Error(
-            isEn
-              ? `Server AI key (GEMINI_API_KEY) is missing on the server (HTTP ${response.status}).`
-              : `A chave de IA (GEMINI_API_KEY) falta no servidor (HTTP ${response.status}).`
           );
         }
 
@@ -623,58 +841,15 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
 
       if (!isOpenRef.current || !isMountedRef.current) return;
 
-      const parsed = payload as VoiceInterpretResponse;
-      const finalTranscript = (parsed.transcript || input.transcript || '').trim();
-
-      if (!finalTranscript) {
-        setStatus('idle');
-        setNoSpeechDetected(true);
-        setStep('voice');
-        return;
-      }
-
-      setTranscript(finalTranscript);
-      setVoiceIntent(parsed.intent || 'unknown');
-      setDelayMinutes(
-        typeof parsed.delayMin === 'number' && parsed.delayMin > 0
-          ? Math.round(parsed.delayMin)
-          : null
-      );
-      setReason(parsed.reason || null);
-      setConfidence(
-        typeof parsed.confidence === 'number' ? Math.min(1, Math.max(0, parsed.confidence)) : 0.5
-      );
-      setClarification(parsed.clarification || null);
-      setSubject(parsed.subject || '');
-      setBody(parsed.body || '');
-
-      const currentValid = extractValidRecipients(targetTrip.attendees);
-      if (Array.isArray(parsed.targetNicknames) && parsed.targetNicknames.length > 0) {
-        const needleSet = parsed.targetNicknames.map((n) => n.trim().toLowerCase());
-        const matched = currentValid.filter((r) => {
-          const nick = (r.nickname || '').trim().toLowerCase();
-          const name = (r.name || '').trim().toLowerCase();
-          return needleSet.some(
-            (needle) =>
-              (nick && (nick === needle || nick.includes(needle) || needle.includes(nick))) ||
-              (name && (name === needle || name.includes(needle) || needle.includes(name)))
-          );
-        });
-        setSelectedRecipientEmails(
-          matched.length > 0
-            ? matched.map((r) => r.email)
-            : currentValid.map((r) => r.email)
-        );
-      } else {
-        setSelectedRecipientEmails(currentValid.map((r) => r.email));
-      }
-
-      setStep('configure');
-      setStatus('preview');
+      applyInterpretationResult(payload as VoiceInterpretResponse, input.transcript);
     } catch (err) {
       if (!isOpenRef.current || !isMountedRef.current) return;
       const isAbort = err instanceof Error && err.name === 'AbortError';
       if (isAbort && isManualAbortRef.current) {
+        return;
+      }
+      if (input.allowLocalTextFallback && input.transcript && input.transcript.trim()) {
+        applyLocalTypedFallback(input.transcript.trim(), missingApiKeyFailure);
         return;
       }
       setStatus('idle');
@@ -1222,7 +1397,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       return;
     }
     cleanupCapture();
-    void analyzeWithServer({ transcript: cleaned });
+    void analyzeWithServer({ transcript: cleaned, allowLocalTextFallback: true });
   };
 
   const handleTryAgain = () => {
@@ -1232,6 +1407,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     setTranscript('');
     transcriptRef.current = '';
     setCaptureNotice(null);
+    setLocalFallbackNotice(null);
     setCaptureError(null);
     setNoSpeechDetected(false);
     setSilentAudioDetected(false);
@@ -1749,6 +1925,13 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
             {/* STEP 2: REVIEW & CONFIRM (configure) */}
             {step === 'configure' && (
               <>
+                {localFallbackNotice && (
+                  <div className="p-3 rounded-2xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 text-xs text-sky-800 dark:text-sky-200 flex items-start gap-2">
+                    <Sparkles size={15} className="shrink-0 mt-0.5 text-[#0284C7] dark:text-[#38BDF8]" />
+                    <span className="break-words min-w-0">{localFallbackNotice}</span>
+                  </div>
+                )}
+
                 {/* Clarification or Unknown Intent Warning + Try Again */}
                 {(voiceIntent === 'unknown' || Boolean(clarification)) && (
                   <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2.5">
