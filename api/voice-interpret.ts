@@ -232,7 +232,12 @@ export default async function voiceInterpretHandler(req: ApiRequest, res: ApiRes
     return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey =
+    process.env.GEMINI_API_KEY?.trim() ||
+    process.env.API_KEY?.trim() ||
+    process.env.VITE_GEMINI_API_KEY?.trim() ||
+    process.env.GOOGLE_API_KEY?.trim() ||
+    '';
   if (!apiKey) {
     res.status(502).json({
       code: 'MISSING_GEMINI_API_KEY',
