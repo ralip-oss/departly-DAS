@@ -122,6 +122,8 @@ function mapSpeechErrorMessage(errorCode: string, isEn: boolean): string {
   }
 }
 
+let speechRecognitionBlockedInSession = false;
+
 export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
   isOpen,
   onClose,
@@ -161,6 +163,8 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
 
   // Voice capture state
   const [captureMode, setCaptureMode] = useState<'speech' | 'recorder'>('speech');
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [waveformBars, setWaveformBars] = useState<number[]>(() => Array(12).fill(18));
   const [transcript, setTranscript] = useState('');
   const [typedText, setTypedText] = useState('');
   const [showTextFallback, setShowTextFallback] = useState(
@@ -169,6 +173,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [noSpeechDetected, setNoSpeechDetected] = useState(false);
+  const [silentAudioDetected, setSilentAudioDetected] = useState(false);
 
   // Interpretation & review state ('configure')
   const [voiceIntent, setVoiceIntent] = useState<VoiceInterpretIntent>('unknown');
@@ -213,6 +218,12 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const audioSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const meterRafRef = useRef<number | null>(null);
+  const peakAudioLevelRef = useRef(0);
+  const analyserAttachedRef = useRef(false);
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const maxDurationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const analyzeAbortRef = useRef<AbortController | null>(null);
@@ -239,7 +250,123 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     }
   };
 
+  const stopAudioMeter = () => {
+    if (meterRafRef.current !== null) {
+      cancelAnimationFrame(meterRafRef.current);
+      meterRafRef.current = null;
+    }
+    if (audioSourceRef.current) {
+      try {
+        audioSourceRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      audioSourceRef.current = null;
+    }
+    if (analyserRef.current) {
+      try {
+        analyserRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      analyserRef.current = null;
+    }
+    if (audioContextRef.current) {
+      const ctx = audioContextRef.current;
+      audioContextRef.current = null;
+      if (ctx.state !== 'closed') {
+        ctx.close().catch(() => {
+          // ignore
+        });
+      }
+    }
+    analyserAttachedRef.current = false;
+    setAudioLevel(0);
+    setWaveformBars(Array(12).fill(18));
+  };
+
+  const startAudioMeter = async (stream: MediaStream) => {
+    stopAudioMeter();
+    peakAudioLevelRef.current = 0;
+
+    if (typeof window === 'undefined') return;
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    try {
+      const ctx: AudioContext = new AudioCtx();
+      audioContextRef.current = ctx;
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {
+          // ignore resume rejection
+        });
+      }
+
+      if (
+        !isOpenRef.current ||
+        !isMountedRef.current ||
+        stepRef.current !== 'voice' ||
+        isManualAbortRef.current
+      ) {
+        stopAudioMeter();
+        return;
+      }
+
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.6;
+      source.connect(analyser);
+
+      audioSourceRef.current = source;
+      analyserRef.current = analyser;
+      analyserAttachedRef.current = true;
+
+      const timeData = new Uint8Array(analyser.fftSize);
+      const freqData = new Uint8Array(analyser.frequencyBinCount);
+      let lastUiUpdate = 0;
+
+      const tick = (now: number) => {
+        if (!analyserRef.current || !isListeningRef.current) return;
+        analyserRef.current.getByteTimeDomainData(timeData);
+
+        let sumSq = 0;
+        for (let i = 0; i < timeData.length; i++) {
+          const norm = (timeData[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / timeData.length);
+        if (rms > peakAudioLevelRef.current) {
+          peakAudioLevelRef.current = rms;
+        }
+
+        if (now - lastUiUpdate >= 60) {
+          lastUiUpdate = now;
+          const pct = Math.min(100, Math.round(rms * 350));
+          setAudioLevel(pct);
+
+          analyserRef.current.getByteFrequencyData(freqData);
+          const bars: number[] = [];
+          const stepSize = Math.max(1, Math.floor(freqData.length / 16));
+          for (let b = 0; b < 12; b++) {
+            const val = freqData[b * stepSize] || 0;
+            bars.push(Math.max(10, Math.min(54, Math.round(10 + (val / 255) * 44))));
+          }
+          setWaveformBars(bars);
+        }
+
+        meterRafRef.current = requestAnimationFrame(tick);
+      };
+
+      meterRafRef.current = requestAnimationFrame(tick);
+    } catch (err) {
+      console.warn('[VoiceAIDispatchHUD] Web Audio meter initialization skipped', err);
+      analyserAttachedRef.current = false;
+    }
+  };
+
   const stopMediaTracks = () => {
+    stopAudioMeter();
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((track) => {
         try {
@@ -318,9 +445,14 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       typeof window !== 'undefined' &&
       typeof window.MediaRecorder !== 'undefined';
 
+    const useRecorderPrimary =
+      (speechRecognitionBlockedInSession || !SpeechCtor) && hasRec;
+
     setStep('voice');
     setStatus('idle');
-    setCaptureMode(SpeechCtor ? 'speech' : 'recorder');
+    setCaptureMode(useRecorderPrimary ? 'recorder' : 'speech');
+    setAudioLevel(0);
+    setWaveformBars(Array(12).fill(18));
     setTranscript('');
     transcriptRef.current = '';
     setTypedText('');
@@ -328,8 +460,9 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     setCaptureNotice(null);
     setCaptureError(null);
     setNoSpeechDetected(false);
+    setSilentAudioDetected(false);
     autoAudioFallbackUsedRef.current = false;
-    preferAudioRecorderRef.current = false;
+    preferAudioRecorderRef.current = speechRecognitionBlockedInSession;
 
     setVoiceIntent('unknown');
     setDelayMinutes(null);
@@ -408,7 +541,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
 
     const controller = new AbortController();
     analyzeAbortRef.current = controller;
-    const clientTimeout = setTimeout(() => controller.abort(), 21500);
+    const clientTimeout = setTimeout(() => controller.abort(), 26000);
 
     try {
       const response = await fetch('/api/voice-interpret', {
@@ -436,14 +569,53 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
         }),
       });
 
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) {
+      const contentType = response.headers.get('content-type') || '';
+      const rawText = await response.text();
+      let payload: any = null;
+      try {
+        payload = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        payload = null;
+      }
+
+      if (!response.ok || !payload || typeof payload !== 'object') {
+        console.error('[VoiceAIDispatchHUD] /api/voice-interpret HTTP error', {
+          status: response.status,
+          statusText: response.statusText,
+          contentType,
+          rawPreview: rawText.slice(0, 500),
+        });
+
+        if (response.status === 404) {
+          throw new Error(
+            isEn
+              ? 'Voice backend (/api/voice-interpret) was not found (HTTP 404). Make sure the API serverless route is deployed.'
+              : 'O endpoint de voz (/api/voice-interpret) não foi encontrado (HTTP 404). Verifique se a rota serverless da API está publicada.'
+          );
+        }
+
+        if (payload?.code === 'MISSING_GEMINI_API_KEY') {
+          throw new Error(
+            isEn
+              ? `Server AI key (GEMINI_API_KEY) is missing on the server (HTTP ${response.status}).`
+              : `A chave de IA (GEMINI_API_KEY) falta no servidor (HTTP ${response.status}).`
+          );
+        }
+
+        if (!payload) {
+          throw new Error(
+            isEn
+              ? `Voice server returned an invalid non-JSON response (HTTP ${response.status}, ${contentType || 'unknown'}). Check server deployment logs and GEMINI_API_KEY.`
+              : `O servidor de voz devolveu uma resposta inválida não-JSON (HTTP ${response.status}, ${contentType || 'desconhecido'}). Verifique os logs do servidor e a variável GEMINI_API_KEY.`
+          );
+        }
+
         const errMsg =
-          typeof payload?.error === 'string' && payload.error
-            ? payload.error
+          typeof payload.error === 'string' && payload.error
+            ? `${payload.error} (HTTP ${response.status})`
             : isEn
-            ? 'Failed to interpret voice command.'
-            : 'Falha ao interpretar o comando de voz.';
+            ? `Failed to interpret voice command (HTTP ${response.status}).`
+            : `Falha ao interpretar o comando de voz (HTTP ${response.status}).`;
         throw new Error(errMsg);
       }
 
@@ -505,8 +677,13 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       }
       setStatus('idle');
       setStep('voice');
+      setShowTextFallback(true);
       setCaptureError(
-        err instanceof Error
+        isAbort
+          ? isEn
+            ? 'Voice interpretation timed out waiting for the server. Please try again or type below.'
+            : 'A interpretação de voz excedeu o tempo limite do servidor. Tente novamente ou escreva abaixo.'
+          : err instanceof Error
           ? err.message
           : isEn
           ? 'Could not analyze voice instruction.'
@@ -533,6 +710,13 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
 
     if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
       try {
+        if (typeof mediaRecorderRef.current.requestData === 'function') {
+          try {
+            mediaRecorderRef.current.requestData();
+          } catch {
+            // ignore
+          }
+        }
         mediaRecorderRef.current.stop();
       } catch {
         stopMediaTracks();
@@ -717,23 +901,51 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       }
 
       if (errCode === 'network') {
+        speechRecognitionBlockedInSession = true;
         preferAudioRecorderRef.current = true;
         if (mediaRecorderSupported && !autoAudioFallbackUsedRef.current && !hasFinalResultRef.current) {
           autoAudioFallbackUsedRef.current = true;
           setCaptureError(null);
           setNoSpeechDetected(false);
+          setSilentAudioDetected(false);
           setCaptureNotice(
             isEn
-              ? 'Browser speech service could not connect — recording audio directly for AI transcription instead.'
-              : 'O serviço de voz do navegador não respondeu — a gravar áudio diretamente para transcrição por IA.'
+              ? 'Browser speech service was blocked (network) — switched to direct microphone recording for AI transcription.'
+              : 'O serviço de voz do navegador foi bloqueado (network) — a gravar áudio diretamente do microfone para transcrição por IA.'
           );
-          void startMediaRecorderCapture();
+          void (async () => {
+            await new Promise((resolve) => setTimeout(resolve, 80));
+            if (
+              !isOpenRef.current ||
+              !isMountedRef.current ||
+              stepRef.current !== 'voice'
+            ) {
+              return;
+            }
+            try {
+              await startMediaRecorderCapture();
+            } catch (fallbackErr) {
+              console.error(
+                '[VoiceAIDispatchHUD] Fallback startMediaRecorderCapture failed',
+                fallbackErr
+              );
+              setStatus('idle');
+              setCaptureNotice(null);
+              setShowTextFallback(true);
+              setCaptureError(mapSpeechErrorMessage('network', isEn));
+            }
+          })();
           return;
         }
         setStatus('idle');
         setShowTextFallback(true);
         setCaptureError(mapSpeechErrorMessage('network', isEn));
         return;
+      }
+
+      if (errCode === 'service-not-allowed') {
+        speechRecognitionBlockedInSession = true;
+        preferAudioRecorderRef.current = true;
       }
 
       setStatus('idle');
@@ -795,6 +1007,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
 
     isManualAbortRef.current = false;
     hadErrorRef.current = false;
+    setSilentAudioDetected(false);
     setCaptureMode('recorder');
 
     let stream: MediaStream;
@@ -848,10 +1061,18 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     mediaRecorderRef.current = recorder;
     isListeningRef.current = true;
     setStatus('listening');
+    void startAudioMeter(stream);
 
     maxDurationTimerRef.current = setTimeout(() => {
       if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
         try {
+          if (typeof mediaRecorderRef.current.requestData === 'function') {
+            try {
+              mediaRecorderRef.current.requestData();
+            } catch {
+              // ignore
+            }
+          }
           mediaRecorderRef.current.stop();
         } catch {
           // ignore
@@ -883,6 +1104,8 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       clearTimers();
       isListeningRef.current = false;
       const mime = recorder.mimeType || chosenMimeType || 'audio/webm';
+      const peakLevel = peakAudioLevelRef.current;
+      const hadMeter = analyserAttachedRef.current;
       mediaRecorderRef.current = null;
       stopMediaTracks();
 
@@ -894,14 +1117,31 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       const audioBlob = new Blob(audioChunksRef.current, { type: mime });
       audioChunksRef.current = [];
 
-      if (audioBlob.size <= 2048) {
+      console.info('[VoiceAIDispatchHUD] MediaRecorder stopped', {
+        audioBlobSize: audioBlob.size,
+        audioBlobType: audioBlob.type || mime,
+        peakAudioLevel: Number(peakLevel.toFixed(4)),
+        analyserAttached: hadMeter,
+      });
+
+      const isSilentStream = hadMeter && peakLevel < 0.002;
+      if (audioBlob.size <= 2048 || isSilentStream) {
         setStatus('idle');
         setCaptureNotice(null);
+        setSilentAudioDetected(isSilentStream || audioBlob.size <= 2048);
         setNoSpeechDetected(true);
+        setShowTextFallback(true);
         return;
       }
 
       const reader = new FileReader();
+      reader.onerror = () => {
+        if (!isOpenRef.current || isManualAbortRef.current) return;
+        setStatus('idle');
+        setCaptureNotice(null);
+        setShowTextFallback(true);
+        setCaptureError(mapSpeechErrorMessage('audio-capture', isEn));
+      };
       reader.onloadend = () => {
         if (!isOpenRef.current || isManualAbortRef.current) return;
         const dataUrl = typeof reader.result === 'string' ? reader.result : '';
@@ -918,7 +1158,19 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       reader.readAsDataURL(audioBlob);
     };
 
-    recorder.start(250);
+    try {
+      recorder.start();
+    } catch (startErr) {
+      console.warn('[VoiceAIDispatchHUD] MediaRecorder start() failed', startErr);
+      clearTimers();
+      isListeningRef.current = false;
+      mediaRecorderRef.current = null;
+      stopMediaTracks();
+      setStatus('idle');
+      setCaptureNotice(null);
+      setShowTextFallback(true);
+      setCaptureError(mapSpeechErrorMessage('audio-capture', isEn));
+    }
   };
 
   const handleMicTap = () => {
@@ -931,8 +1183,9 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     setCaptureError(null);
     setCaptureNotice(null);
     setNoSpeechDetected(false);
+    setSilentAudioDetected(false);
 
-    if (preferAudioRecorderRef.current && mediaRecorderSupported) {
+    if ((preferAudioRecorderRef.current || speechRecognitionBlockedInSession) && mediaRecorderSupported) {
       void startMediaRecorderCapture();
     } else if (speechSupported) {
       startWebSpeechCapture();
@@ -950,6 +1203,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     setCaptureError(null);
     setCaptureNotice(null);
     setNoSpeechDetected(false);
+    setSilentAudioDetected(false);
     void startMediaRecorderCapture();
   };
 
@@ -978,6 +1232,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     setCaptureNotice(null);
     setCaptureError(null);
     setNoSpeechDetected(false);
+    setSilentAudioDetected(false);
     setVoiceIntent('unknown');
     setDelayMinutes(null);
     setReason(null);
@@ -1240,21 +1495,55 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
                       </button>
                     </div>
 
-                    {/* Waveform animation while listening */}
+                    {/* Live Waveform & Audio Meter while listening */}
                     {status === 'listening' && (
-                      <div className="flex items-center justify-center gap-1.5 h-10">
-                        {[20, 38, 18, 46, 28, 52, 22, 42, 30, 48, 18, 34].map((h, i) => (
-                          <motion.div
-                            key={i}
-                            animate={{ height: [h * 0.3, h, h * 0.35] }}
-                            transition={{
-                              repeat: Infinity,
-                              duration: 0.55 + (i % 3) * 0.18,
-                              delay: i * 0.04,
-                            }}
-                            className="w-1.5 rounded-full bg-[#29B6F6]"
-                          />
-                        ))}
+                      <div className="w-full max-w-xs space-y-2">
+                        <div className="flex items-center justify-center gap-1.5 h-12">
+                          {captureMode === 'recorder'
+                            ? waveformBars.map((h, i) => (
+                                <div
+                                  key={i}
+                                  style={{ height: `${h}px` }}
+                                  className={`w-1.5 rounded-full transition-[height] duration-75 ${
+                                    audioLevel > 5 ? 'bg-[#29B6F6]' : 'bg-slate-300 dark:bg-slate-700'
+                                  }`}
+                                />
+                              ))
+                            : [20, 38, 18, 46, 28, 52, 22, 42, 30, 48, 18, 34].map((h, i) => (
+                                <motion.div
+                                  key={i}
+                                  animate={{ height: [h * 0.3, h, h * 0.35] }}
+                                  transition={{
+                                    repeat: Infinity,
+                                    duration: 0.55 + (i % 3) * 0.18,
+                                    delay: i * 0.04,
+                                  }}
+                                  className="w-1.5 rounded-full bg-[#29B6F6]"
+                                />
+                              ))}
+                        </div>
+
+                        {captureMode === 'recorder' && (
+                          <div className="space-y-1">
+                            <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                              <div
+                                style={{ width: `${audioLevel}%` }}
+                                className={`h-full rounded-full transition-[width] duration-75 ${
+                                  audioLevel > 8 ? 'bg-emerald-500' : 'bg-amber-400'
+                                }`}
+                              />
+                            </div>
+                            <span className="font-mono-telemetry text-[10px] text-slate-500 dark:text-slate-400 block">
+                              {audioLevel > 3
+                                ? isEn
+                                  ? `Mic signal detected (${audioLevel}%)`
+                                  : `Sinal do microfone detetado (${audioLevel}%)`
+                                : isEn
+                                ? 'Waiting for sound — speak close to the mic...'
+                                : 'A aguardar som — fale próximo do microfone...'}
+                            </span>
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -1312,13 +1601,17 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
                       </div>
                     )}
 
-                    {/* No speech detected notice + Try again */}
+                    {/* No speech / silent mic detected notice + Try again */}
                     {noSpeechDetected && (
                       <div className="w-full p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-left space-y-2.5">
                         <div className="flex items-start gap-2 text-amber-800 dark:text-amber-300 text-xs font-medium">
                           <AlertTriangle size={16} className="shrink-0 mt-0.5" />
                           <span>
-                            {isEn
+                            {silentAudioDetected
+                              ? isEn
+                                ? 'Your microphone stream returned silence or empty audio (common in embedded iframes or with the wrong input device). Check your mic input, try recording again, or type below.'
+                                : 'O fluxo do microfone devolveu silêncio ou áudio vazio (comum em iframes ou com o dispositivo de entrada errado). Verifique o microfone, tente gravar novamente ou escreva abaixo.'
+                              : isEn
                               ? 'No speech detected. Speak clearly for at least 3 words and try again.'
                               : 'Sem fala detetada. Fale claramente pelo menos 3 palavras e tente novamente.'}
                           </span>

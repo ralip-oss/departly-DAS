@@ -1,10 +1,53 @@
-import type { Request, Response } from 'express';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import type {
-  VoiceInterpretIntent,
-  VoiceInterpretRequest,
-  VoiceInterpretResponse,
-} from '../src/types.ts';
+
+type VoiceInterpretIntent = 'notify_delay' | 'cancel' | 'unknown';
+
+interface VoiceInterpretRecipientContext {
+  name: string;
+  nickname?: string;
+}
+
+interface VoiceInterpretTripContext {
+  title: string;
+  scheduledTime: string;
+  liveEtaStr: string;
+  liveDelayMin: number;
+  recipients: VoiceInterpretRecipientContext[];
+  senderName: string;
+  voiceTone: 'Empathetic & Professional' | 'Direct & Concise' | 'Executive Formal';
+}
+
+interface VoiceInterpretRequest {
+  transcript?: string;
+  audioBase64?: string;
+  mimeType?: string;
+  language: 'pt' | 'en';
+  trip: VoiceInterpretTripContext;
+}
+
+interface VoiceInterpretResponse {
+  transcript: string;
+  intent: VoiceInterpretIntent;
+  delayMin: number | null;
+  reason: string | null;
+  targetNicknames: string[];
+  confidence: number;
+  subject: string;
+  body: string;
+  clarification: string | null;
+}
+
+interface ApiRequest {
+  method?: string;
+  body?: unknown;
+  on?: unknown;
+  [Symbol.asyncIterator]?: () => AsyncIterator<Buffer | string>;
+}
+
+interface ApiResponse {
+  status(code: number): ApiResponse;
+  json(body: unknown): unknown;
+}
 
 const ALLOWED_AUDIO_MIME_PREFIXES = [
   'audio/webm',
@@ -16,7 +59,52 @@ const ALLOWED_AUDIO_MIME_PREFIXES = [
   'audio/aac',
 ];
 
-const MODEL_TIMEOUT_MS = 20000;
+const TEXT_MODEL_TIMEOUT_MS = 7500;
+const FALLBACK_MODEL_TIMEOUT_MS = 9500;
+
+function sanitizeErrorMessage(raw: string): string {
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]+/g, '[REDACTED]')
+    .replace(/key=[^&\s]+/gi, 'key=[REDACTED]')
+    .slice(0, 240);
+}
+
+function isTransientOrTimeoutError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  return (
+    msg === 'MODEL_TIMEOUT' ||
+    msg === 'EMPTY_MODEL_RESPONSE' ||
+    lower.includes('abort') ||
+    lower.includes('timeout') ||
+    lower.includes('503') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('429') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('500') ||
+    lower.includes('internal') ||
+    lower.includes('deadline_exceeded')
+  );
+}
+
+function extractJsonObjectText(rawText: string): string {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) return '';
+  if (cleaned.startsWith('{') && cleaned.endsWith('}')) {
+    return cleaned;
+  }
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return cleaned.slice(firstBrace, lastBrace + 1);
+  }
+  return cleaned;
+}
 
 function sanitizeBaseMimeType(rawMime?: string): string {
   if (!rawMime || typeof rawMime !== 'string') return 'audio/webm';
@@ -45,12 +133,72 @@ function computeEtaFromDelay(scheduledTime: string, delayMin: number | null, fal
   return `${etaH}:${etaM}`;
 }
 
-export default async function voiceInterpretHandler(req: Request, res: Response) {
-  if (req.method && req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method not allowed.' });
+async function readJsonBody(req: ApiRequest): Promise<Partial<VoiceInterpretRequest>> {
+  if (req.body !== undefined && req.body !== null) {
+    if (typeof req.body === 'string') {
+      try {
+        const parsed = JSON.parse(req.body);
+        return parsed && typeof parsed === 'object' ? (parsed as Partial<VoiceInterpretRequest>) : {};
+      } catch {
+        return {};
+      }
+    }
+    if (Buffer.isBuffer(req.body)) {
+      try {
+        const parsed = JSON.parse(req.body.toString('utf8'));
+        return parsed && typeof parsed === 'object' ? (parsed as Partial<VoiceInterpretRequest>) : {};
+      } catch {
+        return {};
+      }
+    }
+    if (typeof req.body === 'object') {
+      return req.body as Partial<VoiceInterpretRequest>;
+    }
   }
 
-  const body = (req.body || {}) as Partial<VoiceInterpretRequest>;
+  if (typeof req[Symbol.asyncIterator] === 'function') {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    for await (const chunk of req as AsyncIterable<Buffer | string>) {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      totalBytes += buf.length;
+      if (totalBytes > 10 * 1024 * 1024) {
+        throw new Error('PAYLOAD_TOO_LARGE');
+      }
+      chunks.push(buf);
+    }
+    const raw = Buffer.concat(chunks).toString('utf8').trim();
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as Partial<VoiceInterpretRequest>) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  return {};
+}
+
+export default async function voiceInterpretHandler(req: ApiRequest, res: ApiResponse): Promise<void> {
+  if (req.method && req.method !== 'POST') {
+    res.status(405).json({ error: 'Method not allowed.' });
+    return;
+  }
+
+  let body: Partial<VoiceInterpretRequest> = {};
+  try {
+    body = await readJsonBody(req);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg === 'PAYLOAD_TOO_LARGE') {
+      res.status(413).json({ error: 'Audio payload exceeds 10 MB limit.' });
+      return;
+    }
+    res.status(400).json({ error: 'Invalid JSON request body.' });
+    return;
+  }
+
   const language = body.language === 'en' ? 'en' : 'pt';
   const isEn = language === 'en';
 
@@ -60,33 +208,47 @@ export default async function voiceInterpretHandler(req: Request, res: Response)
   const hasAudio = rawAudio.length > 0;
 
   if (!hasTranscript && !hasAudio) {
-    return res.status(400).json({
+    res.status(400).json({
       error: isEn
         ? 'Empty voice input. Speak or type an instruction.'
         : 'Entrada de voz vazia. Fale ou escreva uma instrução.',
     });
+    return;
   }
 
   if (hasAudio && !/^[A-Za-z0-9+/=\s]+$/.test(rawAudio)) {
-    return res.status(400).json({
+    res.status(400).json({
       error: isEn ? 'Invalid audio encoding.' : 'Formato de áudio inválido.',
     });
+    return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    return res.status(502).json({
+  if (hasAudio && !hasTranscript && rawAudio.length < 512) {
+    res.status(400).json({
       error: isEn
-        ? 'AI voice service is not configured on the server.'
-        : 'Serviço de IA de voz não configurado no servidor.',
+        ? 'Audio recording is empty or too short.'
+        : 'A gravação de áudio está vazia ou demasiado curta.',
     });
+    return;
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    res.status(502).json({
+      code: 'MISSING_GEMINI_API_KEY',
+      error: isEn
+        ? 'GEMINI_API_KEY is not configured on the server.'
+        : 'A variável GEMINI_API_KEY não está configurada no servidor.',
+    });
+    return;
   }
 
   const trip = body.trip;
   if (!trip || typeof trip !== 'object') {
-    return res.status(400).json({
+    res.status(400).json({
       error: isEn ? 'Missing trip context.' : 'Contexto da viagem em falta.',
     });
+    return;
   }
 
   const safeTitle = String(trip.title || 'Reunião').slice(0, 120);
@@ -124,7 +286,7 @@ export default async function voiceInterpretHandler(req: Request, res: Response)
   const systemInstruction = `És o intérprete de comandos de voz do assistente Departly para um condutor profissional.
 Regras obrigatórias:
 1. O locutor é um condutor. Extrai APENAS factos explicitamente falados. NUNCA inventes um atraso, um motivo nem um nome.
-2. Se houver áudio em anexo, transcreve primeiro com rigor o que foi dito para o campo "transcript" antes de interpretar. Se o áudio não contiver fala inteligível, devolve "transcript": "", "intent": "unknown", "delayMin": null e "clarification" em ${
+2. Se houver áudio em anexo, transcreve primeiro com rigor o que foi dito para o campo "transcript" antes de interpretar. ATENÇÃO CRÍTICA: se o áudio for silêncio, ruído de fundo, cliques ou não tiver palavras humanas claramente audíveis, NUNCA inventes nem adivinhes uma frase — devolve OBRIGATORIAMENTE "transcript": "", "intent": "unknown", "delayMin": null e "clarification" em ${
     isEn ? 'EN-UK' : 'PT-PT'
   }.
 3. Converte durações faladas para minutos inteiros (ex.: "meia hora" -> 30, "uma hora" -> 60, "um quarto de hora" -> 15, "vinte minutos" -> 20).
@@ -162,113 +324,139 @@ ${hasTranscript ? `Transcrição captada pelo navegador:\n"${rawTranscript}"` : 
     },
   });
 
-  const controller = new AbortController();
-  const timeoutHandle = setTimeout(() => {
-    controller.abort();
-  }, MODEL_TIMEOUT_MS);
+  const baseMime = sanitizeBaseMimeType(body.mimeType);
+  const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+  if (hasAudio) {
+    parts.push({
+      inlineData: {
+        mimeType: baseMime,
+        data: rawAudio,
+      },
+    });
+  }
+  parts.push({ text: promptText });
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      transcript: {
+        type: Type.STRING,
+        description: 'Verbatim speech transcript.',
+      },
+      intent: {
+        type: Type.STRING,
+        enum: ['notify_delay', 'cancel', 'unknown'],
+        description: 'Driver command intent.',
+      },
+      delayMin: {
+        type: Type.INTEGER,
+        nullable: true,
+        description: 'Delay in integer minutes or null if unknown/not stated.',
+      },
+      reason: {
+        type: Type.STRING,
+        nullable: true,
+        description: 'Spoken reason for delay or null.',
+      },
+      targetNicknames: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: 'Mentioned recipient nicknames/names, empty array means all.',
+      },
+      confidence: {
+        type: Type.NUMBER,
+        description: 'Confidence score between 0 and 1.',
+      },
+      subject: {
+        type: Type.STRING,
+        description: 'Polite email subject in European Portuguese.',
+      },
+      body: {
+        type: Type.STRING,
+        description: 'Polite short email body in European Portuguese.',
+      },
+      clarification: {
+        type: Type.STRING,
+        nullable: true,
+        description: 'Clarification prompt for the user when details are missing or unrelated.',
+      },
+    },
+    required: [
+      'transcript',
+      'intent',
+      'delayMin',
+      'reason',
+      'targetNicknames',
+      'confidence',
+      'subject',
+      'body',
+      'clarification',
+    ],
+  };
+
+  async function callModel(
+    model: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite',
+    thinkingLevel: ThinkingLevel,
+    timeoutMs: number
+  ): Promise<Partial<VoiceInterpretResponse>> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const generatePromise = ai.models.generateContent({
+        model,
+        contents: { parts },
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema,
+          thinkingConfig: { thinkingLevel },
+          abortSignal: controller.signal,
+        },
+      });
+
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error('MODEL_TIMEOUT'));
+        }, timeoutMs);
+      });
+
+      const aiResponse = await Promise.race([generatePromise, timeoutPromise]);
+      const rawJsonText = extractJsonObjectText(aiResponse.text ?? '');
+      if (!rawJsonText) {
+        const finishReason = aiResponse.candidates?.[0]?.finishReason;
+        throw new Error(
+          finishReason ? `EMPTY_MODEL_RESPONSE (${finishReason})` : 'EMPTY_MODEL_RESPONSE'
+        );
+      }
+
+      return JSON.parse(rawJsonText) as Partial<VoiceInterpretResponse>;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 
   try {
-    const parts: Array<
-      { text: string } | { inlineData: { mimeType: string; data: string } }
-    > = [];
-
-    if (hasAudio) {
-      parts.push({
-        inlineData: {
-          mimeType: sanitizeBaseMimeType(body.mimeType),
-          data: rawAudio,
-        },
-      });
+    let parsed: Partial<VoiceInterpretResponse>;
+    try {
+      parsed = await callModel('gemini-4-hydrogen', ThinkingLevel.LOW, TEXT_MODEL_TIMEOUT_MS);
+    } catch (primaryErr) {
+      const primaryMsg = sanitizeErrorMessage(
+        primaryErr instanceof Error ? primaryErr.message : String(primaryErr)
+      );
+      if (!isTransientOrTimeoutError(primaryErr)) {
+        throw primaryErr;
+      }
+      console.warn(
+        `[api/voice-interpret] Primary model failed (${primaryMsg}); falling back to gemini-3.1-flash-lite`
+      );
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      parsed = await callModel(
+        'gemini-3.1-flash-lite',
+        ThinkingLevel.MINIMAL,
+        FALLBACK_MODEL_TIMEOUT_MS
+      );
     }
-    parts.push({ text: promptText });
-
-    const responseSchema = {
-      type: Type.OBJECT,
-      properties: {
-        transcript: {
-          type: Type.STRING,
-          description: 'Verbatim speech transcript.',
-        },
-        intent: {
-          type: Type.STRING,
-          enum: ['notify_delay', 'cancel', 'unknown'],
-          description: 'Driver command intent.',
-        },
-        delayMin: {
-          type: Type.INTEGER,
-          nullable: true,
-          description: 'Delay in integer minutes or null if unknown/not stated.',
-        },
-        reason: {
-          type: Type.STRING,
-          nullable: true,
-          description: 'Spoken reason for delay or null.',
-        },
-        targetNicknames: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: 'Mentioned recipient nicknames/names, empty array means all.',
-        },
-        confidence: {
-          type: Type.NUMBER,
-          description: 'Confidence score between 0 and 1.',
-        },
-        subject: {
-          type: Type.STRING,
-          description: 'Polite email subject in European Portuguese.',
-        },
-        body: {
-          type: Type.STRING,
-          description: 'Polite short email body in European Portuguese.',
-        },
-        clarification: {
-          type: Type.STRING,
-          nullable: true,
-          description: 'Clarification prompt for the user when details are missing or unrelated.',
-        },
-      },
-      required: [
-        'transcript',
-        'intent',
-        'delayMin',
-        'reason',
-        'targetNicknames',
-        'confidence',
-        'subject',
-        'body',
-        'clarification',
-      ],
-    };
-
-    const generatePromise = ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: { parts },
-      config: {
-        systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        abortSignal: controller.signal,
-      },
-    });
-
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      setTimeout(() => {
-        reject(new Error('MODEL_TIMEOUT'));
-      }, MODEL_TIMEOUT_MS);
-    });
-
-    const aiResponse = await Promise.race([generatePromise, timeoutPromise]);
-    const rawJsonText = (aiResponse.text ?? '').trim();
-    if (!rawJsonText) {
-      return res.status(502).json({
-        error: isEn
-          ? 'Empty response from voice AI model.'
-          : 'Resposta vazia do modelo de IA de voz.',
-      });
-    }
-
-    const parsed = JSON.parse(rawJsonText) as Partial<VoiceInterpretResponse>;
 
     const finalTranscript =
       typeof parsed.transcript === 'string' && parsed.transcript.trim()
@@ -346,22 +534,36 @@ ${hasTranscript ? `Transcrição captada pelo navegador:\n"${rawTranscript}"` : 
       clarification,
     };
 
-    return res.status(200).json(result);
+    res.status(200).json(result);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg === 'MODEL_TIMEOUT' || msg.toLowerCase().includes('abort')) {
-      return res.status(502).json({
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeMsg = sanitizeErrorMessage(rawMsg);
+    console.error('[api/voice-interpret] Gemini interpretation error:', safeMsg);
+    if (rawMsg === 'MODEL_TIMEOUT' || rawMsg.toLowerCase().includes('abort')) {
+      res.status(502).json({
+        code: 'MODEL_TIMEOUT',
         error: isEn
           ? 'Voice interpretation timed out. Please try again.'
           : 'A interpretação de voz excedeu o tempo limite. Tente novamente.',
       });
+      return;
     }
-    return res.status(502).json({
+    if (rawMsg.startsWith('EMPTY_MODEL_RESPONSE')) {
+      res.status(502).json({
+        code: 'EMPTY_MODEL_RESPONSE',
+        detail: safeMsg,
+        error: isEn
+          ? 'Empty response from voice AI model.'
+          : 'Resposta vazia do modelo de IA de voz.',
+      });
+      return;
+    }
+    res.status(502).json({
+      code: 'GEMINI_ERROR',
+      detail: safeMsg,
       error: isEn
-        ? 'Failed to interpret voice instruction with Gemini.'
-        : 'Falha ao interpretar o comando de voz com o Gemini.',
+        ? `Failed to interpret voice instruction with Gemini: ${safeMsg}`
+        : `Falha ao interpretar o comando de voz com o Gemini: ${safeMsg}`,
     });
-  } finally {
-    clearTimeout(timeoutHandle);
   }
 }
