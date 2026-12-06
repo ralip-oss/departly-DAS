@@ -26,13 +26,15 @@ import firebaseConfig from '../firebase-applet-config.json';
 import { TripEvent, UserProfile } from './types';
 
 const app = initializeApp(firebaseConfig);
-const firestoreDbId = firebaseConfig.firestoreDatabaseId;
-export const db = getFirestore(app, firestoreDbId);
+const configuredDbId = firebaseConfig.firestoreDatabaseId?.trim();
+const firestoreDbId =
+  configuredDbId && configuredDbId !== '(default)' ? configuredDbId : undefined;
+export const db = firestoreDbId ? getFirestore(app, firestoreDbId) : getFirestore(app);
 export const auth = getAuth(app);
 
 console.info('[Departly Firebase]', {
   projectId: firebaseConfig.projectId,
-  firestoreDatabaseId: firestoreDbId,
+  firestoreDatabaseId: firestoreDbId || '(default)',
 });
 
 export enum OperationType {
@@ -547,7 +549,7 @@ export async function saveTripToFirestore(uid: string, trip: TripEvent): Promise
   }
 
   console.info('[Departly Firestore] saveTripToFirestore', {
-    databaseId: firestoreDbId,
+    databaseId: firestoreDbId || '(default)',
     projectId: firebaseConfig.projectId,
     uid,
     userProfileExists,
