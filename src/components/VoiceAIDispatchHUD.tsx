@@ -366,6 +366,21 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const maxDurationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const analyzeAbortRef = useRef<AbortController | null>(null);
+  const textTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const openAndFocusTextFallback = () => {
+    setShowTextFallback(true);
+    setTimeout(() => {
+      if (isMountedRef.current && textTextareaRef.current) {
+        textTextareaRef.current.focus();
+      }
+    }, 60);
+  };
+
+  const getCalmMicBlockedMessage = () =>
+    isEn
+      ? 'Microphone access was blocked by the browser or embedded preview. You can open the app in a standalone tab or type your delay message below.'
+      : 'O acesso ao microfone foi bloqueado pelo navegador ou pela pré-visualização incorporada. Pode abrir num separador autónomo ou escrever a sua mensagem abaixo.';
 
   const detachRecognitionHandlers = (rec: any) => {
     if (!rec) return;
@@ -854,7 +869,16 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       }
       setStatus('idle');
       setStep('voice');
-      setShowTextFallback(true);
+      openAndFocusTextFallback();
+      if (missingApiKeyFailure) {
+        setCaptureError(null);
+        setCaptureNotice(
+          isEn
+            ? 'Direct audio transcription requires a server AI key. Type your delay notice below and your email draft will be prepared automatically.'
+            : 'A transcrição direta de áudio gravado requer uma chave de IA no servidor. Escreva o seu aviso de atraso abaixo para gerar o rascunho automaticamente.'
+        );
+        return;
+      }
       setCaptureError(
         isAbort
           ? isEn
@@ -1120,18 +1144,29 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
         return;
       }
 
-      if (errCode === 'service-not-allowed') {
+      const capturedWords = transcriptRef.current.trim().split(/\s+/).filter(Boolean);
+      if (capturedWords.length >= 3 && hasFinalResultRef.current) {
+        void analyzeWithServer({
+          transcript: transcriptRef.current.trim(),
+          allowLocalTextFallback: true,
+        });
+        return;
+      }
+
+      if (errCode === 'service-not-allowed' || errCode === 'not-allowed') {
         speechRecognitionBlockedInSession = true;
         preferAudioRecorderRef.current = true;
+        setStatus('idle');
+        setCaptureError(null);
+        setNoSpeechDetected(false);
+        setCaptureNotice(getCalmMicBlockedMessage());
+        openAndFocusTextFallback();
+        return;
       }
 
       setStatus('idle');
-      if (
-        errCode === 'not-allowed' ||
-        errCode === 'service-not-allowed' ||
-        errCode === 'audio-capture'
-      ) {
-        setShowTextFallback(true);
+      if (errCode === 'audio-capture') {
+        openAndFocusTextFallback();
       }
 
       setCaptureError(mapSpeechErrorMessage(errCode, isEn));
@@ -1152,7 +1187,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       const finalText = transcriptRef.current.trim();
       const words = finalText.split(/\s+/).filter(Boolean);
       if (words.length >= 3) {
-        void analyzeWithServer({ transcript: finalText });
+        void analyzeWithServer({ transcript: finalText, allowLocalTextFallback: true });
       } else {
         setStatus('idle');
         setNoSpeechDetected(true);
@@ -1168,14 +1203,14 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       recognitionRef.current = null;
       detachRecognitionHandlers(recognition);
       setStatus('idle');
-      setShowTextFallback(true);
+      openAndFocusTextFallback();
       setCaptureError(mapSpeechErrorMessage('audio-capture', isEn));
     }
   };
 
   const startMediaRecorderCapture = async () => {
     if (!mediaRecorderSupported) {
-      setShowTextFallback(true);
+      openAndFocusTextFallback();
       return;
     }
     if (isListeningRef.current || mediaStreamRef.current) {
@@ -1194,11 +1229,12 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       const name = String(err?.name || '');
       console.warn('[VoiceAIDispatchHUD] getUserMedia failed', { name, message: err?.message });
       setStatus('idle');
-      setCaptureNotice(null);
-      setShowTextFallback(true);
+      openAndFocusTextFallback();
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        setCaptureError(mapSpeechErrorMessage('not-allowed', isEn));
+        setCaptureError(null);
+        setCaptureNotice(getCalmMicBlockedMessage());
       } else {
+        setCaptureNotice(null);
         setCaptureError(mapSpeechErrorMessage('audio-capture', isEn));
       }
       return;
@@ -1871,6 +1907,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
                       {showTextFallback && (
                         <form onSubmit={handleTextSubmit} className="mt-3 space-y-2 text-left">
                           <textarea
+                            ref={textTextareaRef}
                             value={typedText}
                             onChange={(e) => setTypedText(e.target.value)}
                             rows={3}

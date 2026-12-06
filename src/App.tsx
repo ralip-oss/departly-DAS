@@ -42,6 +42,7 @@ import {
   sendGmailLateWarning,
 } from './services/gmailService';
 import { computeTripLiveEta } from './utils/etaCalculator';
+import { getEarliestPendingTrip } from './utils/transitMode';
 import { SplashScreen } from './screens/SplashScreen';
 import { AuthScreen } from './screens/AuthScreen';
 import { OnboardingScreen } from './screens/OnboardingScreen';
@@ -56,11 +57,6 @@ import { LiveMapScreen } from './screens/LiveMapScreen';
 import { Navigation, NavTab } from './components/Navigation';
 import { VoiceAIDispatchHUD } from './components/VoiceAIDispatchHUD';
 import { ToastContainer } from './components/UIComponents';
-import {
-  EmptyStateView,
-  LoadingStateView,
-  ErrorStateView,
-} from './components/StateViews';
 
 // Provisioned Google Maps API Key
 const GOOGLE_MAPS_API_KEY =
@@ -95,9 +91,6 @@ export default function App() {
   const [isVoiceHUDOpen, setIsVoiceHUDOpen] = useState(false);
   const [voiceHUDTargetTrip, setVoiceHUDTargetTrip] = useState<TripEvent | null>(null);
   const [isNewTripOpen, setIsNewTripOpen] = useState(false);
-
-  // Demo state switcher ('none' | 'empty' | 'loading' | 'error')
-  const [demoState, setDemoState] = useState<'none' | 'empty' | 'loading' | 'error'>('none');
 
   // Time of Day (Morning, Afternoon, Evening)
   const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>('afternoon');
@@ -277,7 +270,7 @@ export default function App() {
 
   // Handler: Simulate unexpected traffic incident
   const handleSimulateTrafficIncident = () => {
-    const active = trips.find((t) => t.status === 'upcoming') || trips[0];
+    const active = getEarliestPendingTrip(trips);
     if (!active) {
       addToast(
         profile.language === 'en' ? 'No Active Trips' : 'Sem Trajetos Ativos',
@@ -778,19 +771,19 @@ export default function App() {
           
           {/* Quota Exceeded Sticky Notice if triggered */}
           {mapsQuotaExceeded && (
-            <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-3.5 py-2 text-xs text-center sticky top-0 z-50 shadow-sm">
-              <span>
-                Google Maps Platform quota reached. If you are the app owner, visit{' '}
-                <a
-                  href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="underline font-semibold text-amber-950 hover:text-amber-800"
-                >
-                  maps developer site
-                </a>{' '}
-                for instructions to update your account.
+            <div className="bg-amber-50 dark:bg-amber-950/90 border-b border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 px-3.5 py-2 text-xs sticky top-0 z-50 shadow-sm flex items-center justify-between gap-2">
+              <span className="flex-1 text-left leading-snug">
+                {profile.language === 'en'
+                  ? 'Google Maps daily quota or billing limit reached. Cached routes remain active; verify billing in Google Cloud.'
+                  : 'Limite diário ou de faturação da API Google Maps atingido. Rotas em cache mantêm-se ativas; verifique a faturação no Google Cloud.'}
               </span>
+              <button
+                type="button"
+                onClick={() => setMapsQuotaExceeded(false)}
+                className="px-2 py-0.5 rounded bg-amber-200/70 dark:bg-amber-900 text-amber-950 dark:text-amber-100 font-semibold text-[11px] shrink-0"
+              >
+                {profile.language === 'en' ? 'Dismiss' : 'Fechar'}
+              </button>
             </div>
           )}
 
@@ -799,10 +792,9 @@ export default function App() {
             currentTab={currentTab}
             onTabChange={(tab) => {
               setCurrentTab(tab);
-              setDemoState('none');
             }}
             onOpenVoiceHUD={() => {
-              const active = trips.find((t) => t.status === 'upcoming') || trips[0];
+              const active = getEarliestPendingTrip(trips);
               setVoiceHUDTargetTrip(active || null);
               setIsVoiceHUDOpen(true);
             }}
@@ -818,42 +810,26 @@ export default function App() {
 
           {/* Scrollable Phone Screen Content Area */}
           <main className="flex-1 overflow-y-auto px-4 py-4 pb-28">
-            {/* DEMO STATE OVERRIDES */}
-            {demoState === 'loading' && <LoadingStateView />}
-
-            {demoState === 'empty' && (
-              <EmptyStateView
-                onAddTrip={() => setIsNewTripOpen(true)}
+            {currentTab === 'dashboard' && (
+              <DashboardScreen
+                profile={{ ...profile, theme: resolvedTheme }}
+                trips={trips}
+                timeOfDay={timeOfDay}
+                onSelectTrip={(trip) => {
+                  setSelectedTrip(trip);
+                  setIsDetailOpen(true);
+                }}
+                onOpenVoiceHUD={(trip) => {
+                  setVoiceHUDTargetTrip(trip || getEarliestPendingTrip(trips));
+                  setIsVoiceHUDOpen(true);
+                }}
+                onOpenNewTrip={() => setIsNewTripOpen(true)}
+                onMarkDeparted={handleMarkDeparted}
+                onSimulateTrafficIncident={handleSimulateTrafficIncident}
+                onDeleteTrip={handleDeleteTrip}
+                currentTime={currentTime}
               />
             )}
-
-            {demoState === 'error' && (
-              <ErrorStateView onRetry={() => setDemoState('none')} />
-            )}
-
-            {/* NORMAL ACTIVE TABS */}
-            {demoState === 'none' && (
-              <>
-                {currentTab === 'dashboard' && (
-                  <DashboardScreen
-                    profile={{ ...profile, theme: resolvedTheme }}
-                    trips={trips}
-                    timeOfDay={timeOfDay}
-                    onSelectTrip={(trip) => {
-                      setSelectedTrip(trip);
-                      setIsDetailOpen(true);
-                    }}
-                    onOpenVoiceHUD={(trip) => {
-                      setVoiceHUDTargetTrip(trip || trips[0] || null);
-                      setIsVoiceHUDOpen(true);
-                    }}
-                    onOpenNewTrip={() => setIsNewTripOpen(true)}
-                    onMarkDeparted={handleMarkDeparted}
-                    onSimulateTrafficIncident={handleSimulateTrafficIncident}
-                    onDeleteTrip={handleDeleteTrip}
-                    currentTime={currentTime}
-                  />
-                )}
 
                 {currentTab === 'trips' && (
                   <TripListScreen
@@ -943,8 +919,6 @@ export default function App() {
                     }}
                     timeOfDay={timeOfDay}
                     onChangeTimeOfDay={(tod) => setTimeOfDay(tod)}
-                    onToggleDemoState={(st) => setDemoState(st)}
-                    currentDemoState={demoState}
                     gmailConnectedEmail={gmailConnectedEmail}
                     onConnectGmail={handleConnectGmail}
                     onDisconnectGmail={handleDisconnectGmail}
@@ -963,7 +937,7 @@ export default function App() {
                       setIsDetailOpen(true);
                     }}
                     onOpenVoiceHUD={(trip) => {
-                      setVoiceHUDTargetTrip(trip || trips[0] || null);
+                      setVoiceHUDTargetTrip(trip || getEarliestPendingTrip(trips));
                       setIsVoiceHUDOpen(true);
                     }}
                     onOpenNewTrip={() => setIsNewTripOpen(true)}
@@ -971,8 +945,6 @@ export default function App() {
                     language={profile.language}
                   />
                 )}
-              </>
-            )}
           </main>
 
           {/* OVERLAY: GMAIL AVISO IA LATE DISPATCH HUD */}
@@ -981,7 +953,7 @@ export default function App() {
               (voiceHUDTargetTrip
                 ? trips.find((tr) => tr.id === voiceHUDTargetTrip.id) || voiceHUDTargetTrip
                 : null) ||
-              trips[0] || {
+              getEarliestPendingTrip(trips) || {
                 id: 'temp-trip',
                 title: profile.language === 'en' ? 'Upcoming Meeting' : 'Próxima Reunião Comercial',
                 clientName: profile.language === 'en' ? 'Client' : 'Cliente Convidado',
@@ -991,13 +963,13 @@ export default function App() {
                 scheduledTime: '15:00',
                 durationMin: 60,
                 travelTimeMin: 20,
-                smartBufferMin: 12,
+                smartBufferMin: profile.defaultBufferMin,
                 departureTime: '14:28',
                 trafficCondition: 'clear' as const,
                 status: 'upcoming' as const,
                 calendarSource: 'Google Calendar',
                 calendarBlockInjected: true,
-                transitMode: 'car' as const,
+                transitMode: profile.primaryTransitMode || ('car' as const),
                 distanceKm: 8.5,
               };
 
@@ -1051,6 +1023,8 @@ export default function App() {
             onCreateTrip={handleCreateTrip}
             language={profile.language}
             currentTime={currentTime}
+            defaultBufferMin={profile.defaultBufferMin}
+            defaultTransitMode={profile.primaryTransitMode}
           />
 
           {/* SYSTEM TOAST NOTIFICATIONS */}

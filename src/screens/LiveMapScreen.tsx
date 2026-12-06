@@ -1,6 +1,5 @@
 // Source: Google Maps Platform Code Assist
-import React, { useState, useEffect } from 'react';
-import { motion } from 'motion/react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { TripEvent, UserProfile, AppLanguage } from '../types';
 import { GoogleMapView } from '../components/GoogleMapView';
 import { PlacesAutocompleteInput, PlaceResult } from '../components/PlacesAutocompleteInput';
@@ -8,25 +7,24 @@ import { Button } from '../components/UIComponents';
 import {
   MapPin,
   Navigation,
-  Clock,
   AlertTriangle,
   CheckCircle2,
-  Car,
   Activity,
-  Sparkles,
-  ExternalLink,
-  ShieldCheck,
-  ChevronRight,
   Plus,
-  RefreshCw,
-  Mic,
-  Gauge,
   Compass,
   Mail,
 } from 'lucide-react';
 import { translations } from '../i18n';
 import { formatDuration } from '../utils/formatTime';
 import { computeTripLiveEta } from '../utils/etaCalculator';
+import {
+  TRANSIT_MODE_OPTIONS,
+  StoredTransitMode,
+  getTransitModeMeta,
+  getEarliestPendingTrip,
+  sortPendingTripsChronologically,
+} from '../utils/transitMode';
+import { computeGoogleRouteMetrics } from '../utils/routeCalculator';
 
 interface LiveMapScreenProps {
   trips: TripEvent[];
@@ -44,7 +42,6 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
   trips,
   profile,
   currentTime = new Date(),
-  onSelectTrip,
   onOpenVoiceHUD,
   onOpenNewTrip,
   onMarkDeparted,
@@ -53,87 +50,116 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
   const isEn = language === 'en';
   const t = translations[language];
 
-  // Active trip selection
-  const [selectedTripId, setSelectedTripId] = useState<string>(
-    trips.length > 0 ? (trips.find((t) => t.status === 'upcoming')?.id || trips[0].id) : ''
+  const pendingTrips = sortPendingTripsChronologically(trips);
+
+  // Active trip selection (defaults to earliest pending trip if any; empty string = custom A->B mode)
+  const [selectedTripId, setSelectedTripId] = useState<string>(() => {
+    const firstPending = getEarliestPendingTrip(trips);
+    return firstPending ? firstPending.id : '';
+  });
+
+  // Sync selected trip when pending trips change
+  useEffect(() => {
+    if (selectedTripId && !pendingTrips.some((tr) => tr.id === selectedTripId)) {
+      const nextPending = pendingTrips[0];
+      setSelectedTripId(nextPending ? nextPending.id : '');
+    }
+  }, [pendingTrips, selectedTripId]);
+
+  // Custom Route Simulator State: clean initial state (no hardcoded Lisbon addresses)
+  const [simOrigin, setSimOrigin] = useState<PlaceResult | null>(null);
+  const [simDest, setSimDest] = useState<PlaceResult | null>(null);
+  const [simOriginText, setSimOriginText] = useState('');
+  const [simDestText, setSimDestText] = useState('');
+  const [simTransitMode, setSimTransitMode] = useState<StoredTransitMode>(
+    profile.primaryTransitMode || 'car'
+  );
+  const [customRouteMetrics, setCustomRouteMetrics] = useState<{
+    distanceKm: number;
+    durationMin: number;
+  } | null>(null);
+  const routeReqSeqRef = useRef(0);
+
+  const activeTrip = pendingTrips.find((tr) => tr.id === selectedTripId) || null;
+  const activeTransitMode: StoredTransitMode = activeTrip?.transitMode || simTransitMode;
+  const modeMeta = getTransitModeMeta(activeTransitMode, language);
+  const ModeIcon = modeMeta.icon;
+
+  // Determine active coordinates and labels (no Lisbon fallback)
+  const originCoords = activeTrip
+    ? activeTrip.originCoordinates || null
+    : simOrigin
+    ? { lat: simOrigin.lat, lng: simOrigin.lng }
+    : null;
+  const destCoords = activeTrip
+    ? activeTrip.destinationCoordinates || null
+    : simDest
+    ? { lat: simDest.lat, lng: simDest.lng }
+    : null;
+
+  const hasCustomRoute = Boolean(!activeTrip && simOrigin && simDest);
+  const hasRouteCoords = Boolean(originCoords && destCoords);
+
+  const originAddress = activeTrip?.originAddress || simOrigin?.address || '';
+  const destAddress = activeTrip?.destinationAddress || simDest?.address || '';
+  const clientOrTitle =
+    activeTrip?.title || (isEn ? 'Custom Transit Route' : 'Trajeto Personalizado A → B');
+  const smartBuffer = activeTrip?.smartBufferMin ?? profile.defaultBufferMin;
+
+  const hasActiveTrip = Boolean(activeTrip);
+  const simOriginLat = simOrigin?.lat ?? null;
+  const simOriginLng = simOrigin?.lng ?? null;
+  const simDestLat = simDest?.lat ?? null;
+  const simDestLng = simDest?.lng ?? null;
+
+  // Recalculate custom route metrics whenever primitive coordinates or simTransitMode change
+  useEffect(() => {
+    if (hasActiveTrip || simOriginLat === null || simOriginLng === null || simDestLat === null || simDestLng === null) {
+      setCustomRouteMetrics(null);
+      return;
+    }
+    const seq = ++routeReqSeqRef.current;
+    void computeGoogleRouteMetrics(
+      { lat: simOriginLat, lng: simOriginLng },
+      { lat: simDestLat, lng: simDestLng },
+      simTransitMode
+    ).then((metrics) => {
+      if (seq !== routeReqSeqRef.current) return;
+      setCustomRouteMetrics({
+        distanceKm: metrics.distanceKm,
+        durationMin: metrics.durationMin,
+      });
+    });
+  }, [hasActiveTrip, simOriginLat, simOriginLng, simDestLat, simDestLng, simTransitMode]);
+
+  const handleMapRouteComputed = useCallback(
+    (metrics: { distanceKm: number; durationMin: number }) => {
+      if (!activeTrip) {
+        setCustomRouteMetrics(metrics);
+      }
+    },
+    [activeTrip]
   );
 
-  // Sync selected trip when trips change
-  useEffect(() => {
-    if (trips.length > 0) {
-      if (!trips.some((t) => t.id === selectedTripId)) {
-        const upcoming = trips.find((t) => t.status === 'upcoming') || trips[0];
-        setSelectedTripId(upcoming.id);
-      }
-    } else {
-      setSelectedTripId('');
-    }
-  }, [trips, selectedTripId]);
+  const currentDistanceKm = activeTrip
+    ? activeTrip.distanceKm
+    : customRouteMetrics?.distanceKm ?? null;
+  const currentTravelTimeMin = activeTrip
+    ? activeTrip.travelTimeMin
+    : customRouteMetrics?.durationMin ?? null;
 
-  // Route Simulator State for when user wants to test custom A -> B or has no trips
-  const [simOrigin, setSimOrigin] = useState<PlaceResult>({
-    name: 'Avenida da Liberdade',
-    address: 'Avenida da Liberdade 245, Lisboa',
-    lat: 38.7223,
-    lng: -9.1485,
-  });
-  const [simDest, setSimDest] = useState<PlaceResult>({
-    name: 'Aeroporto de Lisboa',
-    address: 'Aeroporto Humberto Delgado, Lisboa',
-    lat: 38.7756,
-    lng: -9.1354,
-  });
-  const [simOriginText, setSimOriginText] = useState(simOrigin.address);
-  const [simDestText, setSimDestText] = useState(simDest.address);
-  const [simScheduledTime, setSimScheduledTime] = useState('16:00');
-  const [simBufferMin, setSimBufferMin] = useState(12);
-
-  const activeTrip = trips.find((t) => t.id === selectedTripId);
-
-  // Determine current active coordinates and details (from trip or simulator)
-  const originCoords = activeTrip?.originCoordinates || { lat: simOrigin.lat, lng: simOrigin.lng };
-  const destCoords = activeTrip?.destinationCoordinates || { lat: simDest.lat, lng: simDest.lng };
-  const originAddress = activeTrip?.originAddress || simOrigin.address;
-  const destAddress = activeTrip?.destinationAddress || simDest.address;
-  const clientOrTitle = activeTrip?.title || (isEn ? 'Custom Transit Route' : 'Trajeto Personalizado A → B');
-  const scheduledTimeStr = activeTrip?.scheduledTime || simScheduledTime;
-  const smartBuffer = activeTrip?.smartBufferMin ?? simBufferMin;
-
-  // Real-time calculation of distance & travel time via haversine + road factor
-  const computeRouteMetrics = () => {
-    const R = 6371;
-    const dLat = (destCoords.lat - originCoords.lat) * (Math.PI / 180);
-    const dLon = (destCoords.lng - originCoords.lng) * (Math.PI / 180);
-    const a =
-      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-      Math.cos(originCoords.lat * (Math.PI / 180)) *
-        Math.cos(destCoords.lat * (Math.PI / 180)) *
-        Math.sin(dLon / 2) *
-        Math.sin(dLon / 2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    const straightDist = R * c;
-    const roadDist = Math.max(1.2, Number((straightDist * 1.35).toFixed(1)));
-    const minutes = Math.max(5, Math.round(roadDist * 2.2));
-    return { roadDist, minutes };
-  };
-
-  const { roadDist, minutes: travelMinutes } = computeRouteMetrics();
-  const currentDistanceKm = activeTrip?.distanceKm || roadDist;
-  const currentTravelTimeMin = activeTrip?.travelTimeMin || travelMinutes;
-
-  // Parse scheduled time and calculate real-time punctuality
+  // Parse punctuality & ETA
   const calculatePunctuality = () => {
     if (activeTrip) {
       const live = computeTripLiveEta(activeTrip, currentTime);
       const diffMin = -live.delayMin;
       if (live.isLateByEta) {
         return {
+          hasEta: true,
           status: 'late' as const,
           label: isEn ? 'LATE' : 'ATRASADO',
-          color: 'rose',
           etaStr: live.etaStr,
           diffMin,
-          minutesLeftToSched: -live.delayMin,
           desc: isEn
             ? `ETA ${live.etaStr} (${live.delayMin}m after scheduled meeting)`
             : `ETA às ${live.etaStr} (${live.delayMin}m após o início da reunião)`,
@@ -141,107 +167,83 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
       }
       if (diffMin >= smartBuffer) {
         return {
+          hasEta: true,
           status: 'early' as const,
           label: isEn ? 'SAFE MARGIN' : 'COM FOLGA',
-          color: 'emerald',
           etaStr: live.etaStr,
           diffMin,
-          minutesLeftToSched: diffMin,
           desc: isEn
             ? `Arrival at ${live.etaStr} (+${diffMin}m protected safety buffer)`
             : `Chegada às ${live.etaStr} (+${diffMin}m de margem protegida)`,
         };
       }
       return {
+        hasEta: true,
         status: 'on-time' as const,
         label: isEn ? 'ON TIME' : 'NO HORÁRIO',
-        color: 'sky',
         etaStr: live.etaStr,
         diffMin,
-        minutesLeftToSched: diffMin,
         desc: isEn
           ? `Arrival at ${live.etaStr} (Within scheduled departure window)`
           : `Chegada às ${live.etaStr} (Dentro da janela de partida)`,
       };
     }
 
-    const [schedH, schedM] = scheduledTimeStr.split(':').map(Number);
-    if (isNaN(schedH) || isNaN(schedM)) {
+    if (hasCustomRoute && currentTravelTimeMin !== null) {
+      const etaDate = new Date(currentTime.getTime() + currentTravelTimeMin * 60 * 1000);
+      const etaH = String(etaDate.getHours()).padStart(2, '0');
+      const etaM = String(etaDate.getMinutes()).padStart(2, '0');
+      const etaStr = `${etaH}:${etaM}`;
       return {
+        hasEta: true,
         status: 'on-time' as const,
-        label: isEn ? 'ON TIME' : 'NO HORÁRIO',
-        color: 'sky',
-        etaStr: '15:15',
-        diffMin: 0,
-        desc: isEn ? 'Punctual arrival expected' : 'Chegada pontual prevista',
+        label: modeMeta.shortLabel.toUpperCase(),
+        etaStr,
+        diffMin: smartBuffer,
+        desc: isEn
+          ? `Estimated arrival at ${etaStr} (${formatDuration(currentTravelTimeMin)})`
+          : `Chegada prevista às ${etaStr} (${formatDuration(currentTravelTimeMin)})`,
       };
     }
 
-    const scheduledDate = new Date(currentTime);
-    scheduledDate.setHours(schedH, schedM, 0, 0);
-
-    if (scheduledDate.getTime() < currentTime.getTime() - 2 * 60 * 60 * 1000) {
-      scheduledDate.setDate(scheduledDate.getDate() + 1);
-    }
-
-    const etaDate = new Date(currentTime.getTime() + currentTravelTimeMin * 60 * 1000);
-    const diffMs = scheduledDate.getTime() - etaDate.getTime();
-    const diffMin = Math.round(diffMs / (60 * 1000));
-
-    const etaH = String(etaDate.getHours()).padStart(2, '0');
-    const etaM = String(etaDate.getMinutes()).padStart(2, '0');
-    const etaStr = `${etaH}:${etaM}`;
-
-    const minutesLeftToSched = Math.round((scheduledDate.getTime() - currentTime.getTime()) / (60 * 1000));
-
-    if (diffMin < 0) {
-      const lateBy = Math.abs(diffMin);
-      return {
-        status: 'late' as const,
-        label: isEn ? 'LATE' : 'ATRASADO',
-        color: 'rose',
-        etaStr,
-        diffMin,
-        minutesLeftToSched,
-        desc: isEn
-          ? `ETA ${etaStr} (${lateBy}m after scheduled meeting)`
-          : `ETA às ${etaStr} (${lateBy}m após o início da reunião)`,
-      };
-    } else if (diffMin >= smartBuffer) {
-      return {
-        status: 'early' as const,
-        label: isEn ? 'SAFE MARGIN' : 'COM FOLGA',
-        color: 'emerald',
-        etaStr,
-        diffMin,
-        minutesLeftToSched,
-        desc: isEn
-          ? `Arrival at ${etaStr} (+${diffMin}m protected safety buffer)`
-          : `Chegada às ${etaStr} (+${diffMin}m de margem protegida)`,
-      };
-    } else {
-      return {
-        status: 'on-time' as const,
-        label: isEn ? 'ON TIME' : 'NO HORÁRIO',
-        color: 'sky',
-        etaStr,
-        diffMin,
-        minutesLeftToSched,
-        desc: isEn
-          ? `Arrival at ${etaStr} (Within scheduled departure window)`
-          : `Chegada às ${etaStr} (Dentro da janela de partida)`,
-      };
-    }
+    return {
+      hasEta: false,
+      status: 'on-time' as const,
+      label: isEn ? 'STANDBY' : 'EM ESPERA',
+      etaStr: '—',
+      diffMin: 0,
+      desc: isEn
+        ? 'Select departure (A) and destination (B) to view the route.'
+        : 'Selecione partida (A) e destino (B) para visualizar o percurso.',
+    };
   };
 
   const punctuality = calculatePunctuality();
 
   // Traffic Telemetry
   const traffic = {
-    condition: activeTrip?.trafficCondition || 'moderate',
-    congestionPct: activeTrip?.trafficCondition === 'heavy' ? 82 : activeTrip?.trafficCondition === 'moderate' ? 48 : 18,
-    avgSpeedKmh: activeTrip?.trafficCondition === 'heavy' ? 24 : activeTrip?.trafficCondition === 'moderate' ? 38 : 55,
-    delayNotice: activeTrip?.trafficCondition === 'heavy' ? '+14 min' : activeTrip?.trafficCondition === 'moderate' ? '+5 min' : '0 min',
+    congestionPct:
+      activeTrip?.trafficCondition === 'heavy'
+        ? 82
+        : activeTrip?.trafficCondition === 'moderate'
+        ? 48
+        : 18,
+    avgSpeedKmh:
+      activeTrip?.trafficCondition === 'heavy'
+        ? 24
+        : activeTrip?.trafficCondition === 'moderate'
+        ? 38
+        : activeTransitMode === 'motorcycle'
+        ? 16
+        : activeTransitMode === 'metro'
+        ? 28
+        : 52,
+    delayNotice:
+      activeTrip?.trafficCondition === 'heavy'
+        ? '+14 min'
+        : activeTrip?.trafficCondition === 'moderate'
+        ? '+5 min'
+        : '0 min',
   };
 
   return (
@@ -260,8 +262,8 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {isEn
-              ? 'Real-time telemetry, path calculation from A to B & smart punctuality.'
-              : 'Telemetria ao vivo, traçado de A para B e controlo de pontualidade.'}
+              ? 'Real-time telemetry, road path calculation from A to B & smart punctuality.'
+              : 'Telemetria ao vivo, traçado real de A para B e controlo de pontualidade.'}
           </p>
         </div>
 
@@ -274,10 +276,10 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
         </button>
       </div>
 
-      {/* TRIP SELECTOR CHIPS IF MULTIPLE TRIPS EXIST */}
-      {trips.length > 0 && (
+      {/* PENDING TRIP SELECTOR CHIPS + CUSTOM ROUTE CHIP */}
+      {pendingTrips.length > 0 && (
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-          {trips.map((tr) => {
+          {pendingTrips.map((tr) => {
             const isSelected = tr.id === selectedTripId;
             return (
               <button
@@ -295,25 +297,41 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
               </button>
             );
           })}
+          <button
+            onClick={() => setSelectedTripId('')}
+            className={`px-3 py-1.5 rounded-full text-xs font-mono-telemetry font-semibold whitespace-nowrap transition-all flex items-center gap-1.5 ${
+              selectedTripId === ''
+                ? 'bg-[#0284C7] text-white shadow-sm'
+                : 'bg-white dark:bg-[#10192A] text-slate-600 dark:text-slate-300 border border-[#E1E6F0] dark:border-[#243248] hover:border-slate-300'
+            }`}
+          >
+            <Compass size={12} />
+            <span>{isEn ? 'Custom A → B' : 'Personalizado A → B'}</span>
+          </button>
         </div>
       )}
 
-      {/* INTERACTIVE GOOGLE MAP CANVAS WITH PATH FROM A TO B */}
+      {/* INTERACTIVE GOOGLE MAP CANVAS */}
       <div className="relative rounded-3xl overflow-hidden border border-[#E1E6F0] dark:border-[#243248] shadow-md">
         <GoogleMapView
-          origin={{ lat: originCoords.lat, lng: originCoords.lng, title: originAddress }}
-          destination={{ lat: destCoords.lat, lng: destCoords.lng, title: destAddress }}
+          origin={originCoords ? { ...originCoords, title: originAddress } : null}
+          destination={destCoords ? { ...destCoords, title: destAddress } : null}
+          transitMode={activeTransitMode}
           height="300px"
           zoom={12}
           theme={profile.theme}
           showTraffic={true}
+          language={language}
+          onRouteComputed={handleMapRouteComputed}
         />
 
-        {/* FLOATING PUNCTUALITY STATUS OVERLAY ON THE MAP */}
+        {/* FLOATING STATUS OVERLAY ON THE MAP */}
         <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between pointer-events-none">
           <div
             className={`max-w-full min-w-0 px-3 py-1.5 rounded-2xl backdrop-blur-md border shadow-lg flex items-center gap-2 pointer-events-auto transition-all ${
-              punctuality.status === 'late'
+              !hasRouteCoords
+                ? 'bg-slate-900/80 border-slate-700/70 text-slate-200'
+                : punctuality.status === 'late'
                 ? 'bg-rose-950/85 border-rose-500/50 text-rose-200'
                 : punctuality.status === 'early'
                 ? 'bg-emerald-950/85 border-emerald-500/50 text-emerald-200'
@@ -321,12 +339,14 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
             }`}
           >
             <span
-              className={`w-2.5 h-2.5 shrink-0 rounded-full animate-ping ${
-                punctuality.status === 'late'
-                  ? 'bg-rose-400'
+              className={`w-2.5 h-2.5 shrink-0 rounded-full ${
+                !hasRouteCoords
+                  ? 'bg-slate-400'
+                  : punctuality.status === 'late'
+                  ? 'bg-rose-400 animate-ping'
                   : punctuality.status === 'early'
-                  ? 'bg-emerald-400'
-                  : 'bg-[#38BDF8]'
+                  ? 'bg-emerald-400 animate-ping'
+                  : 'bg-[#38BDF8] animate-ping'
               }`}
             />
             <div className="min-w-0 flex-1">
@@ -346,8 +366,9 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
             <span className="font-mono-telemetry text-[10px] uppercase font-bold text-slate-400 shrink-0">
               {isEn ? 'ACTIVE ROUTE TRAJECTORY' : 'TRAJETÓRIA DO TRAJETO'}
             </span>
-            <span className="font-mono-telemetry text-xs font-bold text-[#0284C7] dark:text-[#38BDF8] min-w-0 max-w-full truncate">
-              {clientOrTitle}
+            <span className="font-mono-telemetry text-xs font-bold text-[#0284C7] dark:text-[#38BDF8] min-w-0 max-w-full truncate inline-flex items-center gap-1">
+              <ModeIcon size={12} className="shrink-0" />
+              <span className="truncate">{clientOrTitle}</span>
             </span>
           </div>
 
@@ -362,7 +383,7 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
                   {isEn ? 'Departure (Origin)' : 'Partida (Origem)'}
                 </span>
                 <p className="text-xs font-semibold text-[#0F172A] dark:text-white truncate">
-                  {originAddress}
+                  {originAddress || (isEn ? 'Not selected yet' : 'Ainda não selecionado')}
                 </p>
               </div>
             </div>
@@ -377,28 +398,31 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
                   {isEn ? 'Destination (Meeting)' : 'Destino (Reunião)'}
                 </span>
                 <p className="text-xs font-semibold text-[#0F172A] dark:text-white truncate">
-                  {destAddress}
+                  {destAddress || (isEn ? 'Not selected yet' : 'Ainda não selecionado')}
                 </p>
               </div>
             </div>
           </div>
         </div>
 
-        {/* TIME LEFT & ETA GRID */}
-        <div className="grid grid-cols-3 gap-1.5 sm:gap-2 text-center">
-          <div className="p-2 sm:p-3 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 min-w-0">
-            <span className="font-mono-telemetry text-[9px] uppercase text-slate-400 block font-semibold truncate">
-              {isEn ? 'Travel Time' : 'Tempo Viagem'}
+        {/* TIME LEFT & ETA GRID (2-COLUMN: Travel Time + Arrival ETA, Meeting Start removed) */}
+        <div className="grid grid-cols-2 gap-2 text-center">
+          <div className="p-2.5 sm:p-3 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 min-w-0">
+            <span className="font-mono-telemetry text-[9px] uppercase text-slate-400 font-semibold inline-flex items-center justify-center gap-1 max-w-full truncate">
+              <ModeIcon size={10} className="shrink-0 text-[#0284C7]" />
+              <span className="truncate">
+                {isEn ? `Travel · ${modeMeta.shortLabel}` : `Tempo Viagem · ${modeMeta.shortLabel}`}
+              </span>
             </span>
             <span className="font-mono-telemetry font-bold text-xs sm:text-sm text-[#0F172A] dark:text-white mt-0.5 block break-words">
-              {formatDuration(currentTravelTimeMin)}
+              {currentTravelTimeMin !== null ? formatDuration(currentTravelTimeMin) : '—'}
             </span>
             <span className="text-[10px] text-slate-400 font-mono-telemetry block truncate">
-              {currentDistanceKm} km
+              {currentDistanceKm !== null ? `${currentDistanceKm} km` : '—'}
             </span>
           </div>
 
-          <div className="p-2 sm:p-3 rounded-2xl bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-900 min-w-0">
+          <div className="p-2.5 sm:p-3 rounded-2xl bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-900 min-w-0">
             <span className="font-mono-telemetry text-[9px] uppercase text-[#0284C7] dark:text-[#38BDF8] block font-semibold truncate">
               {isEn ? 'Arrival ETA' : 'Chegada ETA'}
             </span>
@@ -406,21 +430,15 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
               {punctuality.etaStr}
             </span>
             <span className="text-[9px] sm:text-[10px] text-sky-700 dark:text-sky-300 font-mono-telemetry font-medium block break-words leading-tight">
-              {punctuality.diffMin >= 0
-                ? `+${punctuality.diffMin}m ${isEn ? 'buffer' : 'margem'}`
-                : `${punctuality.diffMin}m ${isEn ? 'late' : 'atraso'}`}
-            </span>
-          </div>
-
-          <div className="p-2 sm:p-3 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 min-w-0">
-            <span className="font-mono-telemetry text-[9px] uppercase text-slate-400 block font-semibold truncate">
-              {isEn ? 'Meeting Start' : 'Hora Reunião'}
-            </span>
-            <span className="font-mono-telemetry font-bold text-xs sm:text-sm text-[#0F172A] dark:text-white mt-0.5 block">
-              {scheduledTimeStr}
-            </span>
-            <span className="text-[10px] text-slate-400 font-mono-telemetry block break-words">
-              +{formatDuration(smartBuffer)}
+              {!punctuality.hasEta
+                ? isEn
+                  ? 'Awaiting A → B'
+                  : 'Aguarda A → B'
+                : activeTrip
+                ? punctuality.diffMin >= 0
+                  ? `+${punctuality.diffMin}m ${isEn ? 'buffer' : 'margem'}`
+                  : `${punctuality.diffMin}m ${isEn ? 'late' : 'atraso'}`
+                : modeMeta.label}
             </span>
           </div>
         </div>
@@ -524,7 +542,7 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
         </div>
       </div>
 
-      {/* QUICK ROUTE TESTING SIMULATOR (WITH REAL GOOGLE MAPS PLACES SEARCH) */}
+      {/* QUICK ROUTE TESTING SIMULATOR (CLEAN EMPTY INITIAL STATE + 3 TRANSPORT MODES) */}
       <div className="p-4 rounded-3xl bg-white dark:bg-[#10192A] border border-[#E1E6F0] dark:border-[#243248] shadow-sm space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <span className="font-mono-telemetry text-xs font-bold text-[#0F172A] dark:text-white uppercase tracking-wider flex items-center gap-1.5 min-w-0">
@@ -536,14 +554,47 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
           </span>
         </div>
 
+        {/* Transport Mode Selector for Custom Route */}
+        <div className="grid grid-cols-3 gap-1.5">
+          {TRANSIT_MODE_OPTIONS.map((opt) => {
+            const OptIcon = opt.icon;
+            const active = simTransitMode === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => {
+                  setSelectedTripId('');
+                  setSimTransitMode(opt.id);
+                }}
+                className={`p-2 rounded-xl border text-center transition-all flex items-center justify-center gap-1.5 min-w-0 ${
+                  active && !activeTrip
+                    ? 'bg-sky-50 dark:bg-sky-950/60 border-[#29B6F6] text-[#0284C7] dark:text-[#38BDF8] font-bold'
+                    : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                <OptIcon size={13} className="shrink-0" />
+                <span className="text-[11px] truncate">{isEn ? opt.shortLabelEn : opt.shortLabelPt}</span>
+              </button>
+            );
+          })}
+        </div>
+
         <div className="space-y-3">
           <PlacesAutocompleteInput
             label={isEn ? 'Custom Departure (Point A)' : 'Partida Personalizada (Ponto A)'}
             placeholder={isEn ? 'Type departure place or address...' : 'Digite morada ou local de saída...'}
             value={simOriginText}
             language={language}
-            onChange={setSimOriginText}
+            onChange={(val) => {
+              setSimOriginText(val);
+              if (!val.trim()) {
+                setSimOrigin(null);
+                setCustomRouteMetrics(null);
+              }
+            }}
             onSelectPlace={(place) => {
+              setSelectedTripId('');
               setSimOrigin(place);
               setSimOriginText(place.address);
             }}
@@ -555,8 +606,15 @@ export const LiveMapScreen: React.FC<LiveMapScreenProps> = ({
             placeholder={isEn ? 'Type destination place or address...' : 'Digite morada ou local de destino...'}
             value={simDestText}
             language={language}
-            onChange={setSimDestText}
+            onChange={(val) => {
+              setSimDestText(val);
+              if (!val.trim()) {
+                setSimDest(null);
+                setCustomRouteMetrics(null);
+              }
+            }}
             onSelectPlace={(place) => {
+              setSelectedTripId('');
               setSimDest(place);
               setSimDestText(place.address);
             }}

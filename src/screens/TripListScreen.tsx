@@ -22,6 +22,7 @@ import { Button, FilterChip } from '../components/UIComponents';
 import { AppLanguage } from '../types';
 import { translations } from '../i18n';
 import { formatDuration } from '../utils/formatTime';
+import { getTransitModeMeta } from '../utils/transitMode';
 
 interface TripListScreenProps {
   trips: TripEvent[];
@@ -166,6 +167,8 @@ export const TripListScreen: React.FC<TripListScreenProps> = ({
             const isCompleted = trip.status === 'completed';
             const isHeavyTraffic =
               trip.trafficCondition === 'heavy' || trip.trafficCondition === 'incident';
+            const modeMeta = getTransitModeMeta(trip.transitMode, language);
+            const ModeIcon = modeMeta.icon;
 
             return (
               <motion.div
@@ -225,6 +228,11 @@ export const TripListScreen: React.FC<TripListScreenProps> = ({
 
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400 font-mono-telemetry mt-1 min-w-0">
                         <span className="break-words">{language === 'en' ? 'Client' : 'Cliente'}: {trip.clientName}</span>
+                        <span>·</span>
+                        <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                          <ModeIcon size={11} className="text-[#0284C7] shrink-0" />
+                          <span>{modeMeta.shortLabel} ({formatDuration(trip.travelTimeMin)})</span>
+                        </span>
                         <span>·</span>
                         <span className="whitespace-nowrap">+{formatDuration(trip.smartBufferMin)} {t.margin}</span>
                         {trip.attendees.filter((a) => a.email).length > 0 && (

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { TripEvent, TripAttendee, AppLanguage } from '../types';
 import {
@@ -6,12 +6,10 @@ import {
   MapPin,
   Clock,
   Calendar,
-  User,
   ShieldCheck,
   Check,
   ArrowRight,
   ArrowLeft,
-  Car,
   Sparkles,
   ChevronDown,
   Navigation as NavigationIcon,
@@ -23,6 +21,13 @@ import { GoogleMapView } from '../components/GoogleMapView';
 import { RecipientManager } from '../components/RecipientManager';
 import { translations } from '../i18n';
 import { formatDuration } from '../utils/formatTime';
+import {
+  TRANSIT_MODE_OPTIONS,
+  StoredTransitMode,
+  getTransitModeMeta,
+} from '../utils/transitMode';
+import { computeGoogleRouteMetrics } from '../utils/routeCalculator';
+import { reverseGeocodeOnce } from '../utils/mapsCache';
 
 interface TripCreationScreenProps {
   isOpen: boolean;
@@ -30,6 +35,8 @@ interface TripCreationScreenProps {
   onCreateTrip: (newTrip: TripEvent) => void;
   language?: AppLanguage;
   currentTime?: Date;
+  defaultBufferMin?: number;
+  defaultTransitMode?: StoredTransitMode;
 }
 
 export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
@@ -38,8 +45,11 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
   onCreateTrip,
   language = 'pt',
   currentTime,
+  defaultBufferMin = 12,
+  defaultTransitMode = 'car',
 }) => {
   const t = translations[language];
+  const isEn = language === 'en';
 
   const [step, setStep] = useState(1);
 
@@ -52,9 +62,11 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
   const [originCoords, setOriginCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [destCoords, setDestCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [scheduledTime, setScheduledTime] = useState('15:30');
-  const [bufferMin, setBufferMin] = useState(12);
-  const [travelTimeMin, setTravelTimeMin] = useState(18);
-  const [distanceKm, setDistanceKm] = useState(8.5);
+  const [bufferMin, setBufferMin] = useState(defaultBufferMin);
+  const [transitMode, setTransitMode] = useState<StoredTransitMode>(defaultTransitMode);
+  const [travelTimeMin, setTravelTimeMin] = useState(0);
+  const [distanceKm, setDistanceKm] = useState(0);
+  const [isCalculatingRoute, setIsCalculatingRoute] = useState(false);
   const [injectCalendar, setInjectCalendar] = useState(true);
   const [autoAiWarningEnabled, setAutoAiWarningEnabled] = useState(false);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false); // Closed by default
@@ -62,10 +74,12 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
   const [showGpsModal, setShowGpsModal] = useState(false);
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [routeNotice, setRouteNotice] = useState('');
+  const routeReqSeqRef = useRef(0);
 
-  // RESET ON EVERY OPEN: Reset step to 1 and wipe all inputs completely
+  // RESET ON EVERY OPEN: Reset step to 1, apply profile defaults, and wipe route inputs
   useEffect(() => {
     if (isOpen) {
+      routeReqSeqRef.current += 1;
       setStep(1);
       setTitle('');
       setClientName('');
@@ -74,9 +88,11 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
       setDestinationAddress('');
       setOriginCoords(null);
       setDestCoords(null);
-      setBufferMin(12);
-      setTravelTimeMin(18);
-      setDistanceKm(8.5);
+      setBufferMin(defaultBufferMin ?? 12);
+      setTransitMode(defaultTransitMode ?? 'car');
+      setTravelTimeMin(0);
+      setDistanceKm(0);
+      setIsCalculatingRoute(false);
       setAutoAiWarningEnabled(false);
       setIsPreviewOpen(false);
       setIsLocating(false);
@@ -91,41 +107,69 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
       const minutes = String(Math.floor(target.getMinutes() / 5) * 5).padStart(2, '0');
       setScheduledTime(`${hours}:${minutes}`);
     }
-  }, [isOpen]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, defaultBufferMin, defaultTransitMode]);
+
+  const recalculateRoute = useCallback(
+    async (
+      orig: { lat: number; lng: number } | null,
+      dest: { lat: number; lng: number } | null,
+      mode: StoredTransitMode
+    ) => {
+      if (!orig || !dest) {
+        setRouteNotice('');
+        return;
+      }
+      const seq = ++routeReqSeqRef.current;
+      setIsCalculatingRoute(true);
+      const metrics = await computeGoogleRouteMetrics(orig, dest, mode);
+      if (seq !== routeReqSeqRef.current) return;
+      setIsCalculatingRoute(false);
+      setDistanceKm(metrics.distanceKm);
+      setTravelTimeMin(metrics.durationMin);
+      const modeMeta = getTransitModeMeta(mode, language);
+      setRouteNotice(
+        language === 'en'
+          ? `${modeMeta.label}: ${metrics.distanceKm} km · ${formatDuration(metrics.durationMin)}`
+          : `${modeMeta.label}: ${metrics.distanceKm} km · ${formatDuration(metrics.durationMin)}`
+      );
+    },
+    [language]
+  );
+
+  const originLat = originCoords?.lat ?? null;
+  const originLng = originCoords?.lng ?? null;
+  const destLat = destCoords?.lat ?? null;
+  const destLng = destCoords?.lng ?? null;
+
+  // Recalculate whenever primitive coordinates or transitMode change
+  useEffect(() => {
+    if (!isOpen) return;
+    if (originLat !== null && originLng !== null && destLat !== null && destLng !== null) {
+      void recalculateRoute(
+        { lat: originLat, lng: originLng },
+        { lat: destLat, lng: destLng },
+        transitMode
+      );
+    }
+  }, [isOpen, originLat, originLng, destLat, destLng, transitMode, recalculateRoute]);
+
+  const handleMapRouteComputed = useCallback(
+    (metrics: { distanceKm: number; durationMin: number }) => {
+      setDistanceKm(metrics.distanceKm);
+      setTravelTimeMin(metrics.durationMin);
+      const modeMeta = getTransitModeMeta(transitMode, language);
+      setRouteNotice(
+        `${modeMeta.label}: ${metrics.distanceKm} km · ${formatDuration(metrics.durationMin)}`
+      );
+    },
+    [transitMode, language]
+  );
 
   if (!isOpen) return null;
 
-  // Calculate driving distance & time through Google Maps formula
-  const computeGoogleMapsRoute = (
-    orig: { lat: number; lng: number } | null,
-    dest: { lat: number; lng: number } | null
-  ) => {
-    if (!orig || !dest) return;
-    const R = 6371; // Earth radius km
-    const dLat = (dest.lat - orig.lat) * (Math.PI / 180);
-    const dLon = (dest.lng - orig.lng) * (Math.PI / 180);
-    const a =
-      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-      Math.cos(orig.lat * (Math.PI / 180)) *
-        Math.cos(dest.lat * (Math.PI / 180)) *
-        Math.sin(dLon / 2) *
-        Math.sin(dLon / 2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    const straightDist = R * c;
-
-    // Approximate road distance (1.35x urban road factor)
-    const roadDist = Math.max(1.2, Number((straightDist * 1.35).toFixed(1)));
-    // Estimate transit travel time (approx 2.2 min per urban km)
-    const minutes = Math.max(5, Math.round(roadDist * 2.2));
-
-    setDistanceKm(roadDist);
-    setTravelTimeMin(minutes);
-    setRouteNotice(
-      language === 'en'
-        ? `Google Maps Route: ${roadDist} km · ~${formatDuration(minutes)} estimated driving`
-        : `Google Maps: ${roadDist} km calculados · ~${formatDuration(minutes)} de viagem estimada`
-    );
-  };
+  const modeMeta = getTransitModeMeta(transitMode, language);
+  const ModeIcon = modeMeta.icon;
 
   // Trigger GPS permission modal upon clicking the button
   const handleUseCurrentLocation = () => {
@@ -144,30 +188,23 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
 
     setIsLocating(true);
     navigator.geolocation.getCurrentPosition(
-      (position) => {
+      async (position) => {
         const lat = position.coords.latitude;
         const lng = position.coords.longitude;
         setOriginCoords({ lat, lng });
 
-        // Reverse geocode if available
-        if ((window as any).google?.maps?.Geocoder) {
-          const geocoder = new (window as any).google.maps.Geocoder();
-          geocoder.geocode({ location: { lat, lng } }, (results: any, status: any) => {
-            setIsLocating(false);
-            if (status === 'OK' && results?.[0]?.formatted_address) {
-              setDepartAddress(results[0].formatted_address);
-            } else {
-              setDepartAddress(`${lat.toFixed(4)}°N, ${lng.toFixed(4)}°W (GPS)`);
-            }
-            computeGoogleMapsRoute({ lat, lng }, destCoords);
-          });
+        const { address, error: geoErr } = await reverseGeocodeOnce(lat, lng, language);
+        setIsLocating(false);
+        if (address) {
+          setDepartAddress(address);
         } else {
           setDepartAddress(`${lat.toFixed(4)}°N, ${lng.toFixed(4)}°W (GPS)`);
-          setIsLocating(false);
-          computeGoogleMapsRoute({ lat, lng }, destCoords);
+          if (geoErr) {
+            setGpsError(geoErr);
+          }
         }
       },
-      (error) => {
+      () => {
         setIsLocating(false);
         // Do NOT use any prebuilt Lisbon coordinates! Show real error message
         setGpsError(t.gpsPermissionDenied + ' ' + t.gpsManualPrompt);
@@ -177,11 +214,12 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
   };
 
   // Calculate departure time dynamically
+  const effectiveTravelMin = travelTimeMin > 0 ? travelTimeMin : 15;
   const calculateDepartureTime = () => {
     const [hours, minutes] = scheduledTime.split(':').map(Number);
     if (isNaN(hours) || isNaN(minutes)) return '14:58';
     const totalMinutes = hours * 60 + minutes;
-    const departureMinutes = totalMinutes - (travelTimeMin + bufferMin);
+    const departureMinutes = totalMinutes - (effectiveTravelMin + bufferMin);
     const depH = Math.floor(((departureMinutes + 1440) % 1440) / 60);
     const depM = (departureMinutes + 1440) % 60;
     return `${String(depH).padStart(2, '0')}:${String(depM).padStart(2, '0')}`;
@@ -190,9 +228,6 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
   const calculatedDeparture = calculateDepartureTime();
 
   const handleFinish = () => {
-    const finalOriginCoords = originCoords || { lat: 38.7223, lng: -9.1485 };
-    const finalDestCoords = destCoords || { lat: 38.7675, lng: -9.0988 };
-
     const derivedClientName =
       clientName.trim() ||
       recipients[0]?.nickname ||
@@ -217,21 +252,21 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
       title: title || (language === 'en' ? 'Client Meeting' : 'Reunião Comercial'),
       clientName: derivedClientName,
       attendees: finalAttendees,
-      originAddress: departAddress || 'Avenida da Liberdade 245, Lisboa',
-      destinationAddress: destinationAddress || 'Alameda dos Oceanos 41, Lisboa',
-      originCoordinates: finalOriginCoords,
-      destinationCoordinates: finalDestCoords,
+      originAddress: departAddress.trim() || (isEn ? 'Origin' : 'Origem'),
+      destinationAddress: destinationAddress.trim() || (isEn ? 'Destination' : 'Destino'),
+      ...(originCoords ? { originCoordinates: originCoords } : {}),
+      ...(destCoords ? { destinationCoordinates: destCoords } : {}),
       scheduledTime,
       durationMin: 60,
-      travelTimeMin,
+      travelTimeMin: effectiveTravelMin,
       smartBufferMin: bufferMin,
       departureTime: calculatedDeparture,
       trafficCondition: 'clear',
       status: 'upcoming',
       calendarSource: 'Google Calendar',
       calendarBlockInjected: injectCalendar,
-      transitMode: 'car',
-      distanceKm,
+      transitMode,
+      distanceKm: distanceKm > 0 ? distanceKm : 5,
       autoAiWarningEnabled,
     };
 
@@ -376,7 +411,6 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
                       onSelectPlace={(place: PlaceResult) => {
                         setDepartAddress(place.address);
                         setOriginCoords({ lat: place.lat, lng: place.lng });
-                        computeGoogleMapsRoute({ lat: place.lat, lng: place.lng }, destCoords);
                       }}
                       icon={<MapPin size={16} className="text-[#0284C7]" />}
                     />
@@ -398,25 +432,58 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
                       onSelectPlace={(place: PlaceResult) => {
                         setDestinationAddress(place.address);
                         setDestCoords({ lat: place.lat, lng: place.lng });
-                        const orig = originCoords || { lat: 38.7223, lng: -9.1485 };
-                        if (!originCoords) setOriginCoords(orig);
-                        computeGoogleMapsRoute(orig, { lat: place.lat, lng: place.lng });
                       }}
                       icon={<MapPin size={16} className="text-[#FF6B57]" />}
                     />
                   </div>
 
+                  {/* TRANSPORT MODE SELECTOR (PER-TRIP OVERRIDE) */}
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-mono-telemetry font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wider block">
+                      {isEn ? 'Transport Mode' : 'Meio de Transporte'}
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {TRANSIT_MODE_OPTIONS.map((opt) => {
+                        const OptIcon = opt.icon;
+                        const active = transitMode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setTransitMode(opt.id)}
+                            className={`p-2.5 rounded-xl border text-center transition-all flex flex-col items-center justify-center gap-1 min-w-0 ${
+                              active
+                                ? 'bg-sky-50 dark:bg-sky-950/60 border-[#29B6F6] text-[#0284C7] dark:text-[#38BDF8] font-bold shadow-sm'
+                                : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:border-slate-300'
+                            }`}
+                          >
+                            <OptIcon size={16} className="shrink-0" />
+                            <span className="text-[11px] leading-tight truncate max-w-full">
+                              {isEn ? opt.labelEn : opt.labelPt}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   {/* Real-time Google Maps Route Calculation Notice */}
-                  {routeNotice && (
+                  {(routeNotice || isCalculatingRoute) && (
                     <div className="p-2.5 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 text-[11px] font-mono-telemetry text-sky-800 dark:text-sky-300 flex items-center gap-2">
                       <Sparkles size={14} className="text-[#0284C7] dark:text-[#38BDF8] shrink-0" />
-                      <span>{routeNotice}</span>
+                      <span>
+                        {isCalculatingRoute
+                          ? isEn
+                            ? `Calculating ${modeMeta.label} route...`
+                            : `A calcular rota (${modeMeta.label})...`
+                          : routeNotice}
+                      </span>
                     </div>
                   )}
                 </div>
               )}
 
-              {/* STEP 2: TIME & BUFFER */}
+              {/* STEP 2: TIME, TRANSPORT MODE & BUFFER */}
               {step === 2 && (
                 <div className="space-y-4">
                   <div>
@@ -436,6 +503,35 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
                     icon={<Clock size={16} />}
                   />
 
+                  <div className="space-y-1.5">
+                    <span className="text-xs font-mono-telemetry font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wider block">
+                      {isEn ? 'Transport Mode' : 'Meio de Transporte'}
+                    </span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {TRANSIT_MODE_OPTIONS.map((opt) => {
+                        const OptIcon = opt.icon;
+                        const active = transitMode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setTransitMode(opt.id)}
+                            className={`p-2.5 rounded-xl border text-center transition-all flex flex-col items-center justify-center gap-1 min-w-0 ${
+                              active
+                                ? 'bg-sky-50 dark:bg-sky-950/60 border-[#29B6F6] text-[#0284C7] dark:text-[#38BDF8] font-bold shadow-sm'
+                                : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:border-slate-300'
+                            }`}
+                          >
+                            <OptIcon size={16} className="shrink-0" />
+                            <span className="text-[11px] leading-tight truncate max-w-full">
+                              {isEn ? opt.labelEn : opt.labelPt}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   <BufferSlider
                     value={bufferMin}
                     onChange={setBufferMin}
@@ -445,9 +541,20 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
 
                   <div className="p-3.5 rounded-2xl bg-[#EBF1F9] dark:bg-[#1E293B] border border-[#E1E6F0] dark:border-[#334155] space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-1.5 font-mono-telemetry text-xs">
-                      <span className="text-slate-500 dark:text-slate-400 min-w-0">{t.calculatedDrivingTime}</span>
+                      <span className="text-slate-500 dark:text-slate-400 min-w-0 inline-flex items-center gap-1.5">
+                        <ModeIcon size={13} className="text-[#0284C7] shrink-0" />
+                        <span>
+                          {isEn ? `Travel (${modeMeta.label}):` : `Tempo (${modeMeta.label}):`}
+                        </span>
+                      </span>
                       <span className="font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0">
-                        {formatDuration(travelTimeMin)} ({distanceKm} km)
+                        {isCalculatingRoute
+                          ? '...'
+                          : originCoords && destCoords
+                          ? `${formatDuration(effectiveTravelMin)} (${distanceKm} km)`
+                          : isEn
+                          ? 'Select A & B for route'
+                          : 'Selecione A e B para calcular'}
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-1.5 font-mono-telemetry text-xs">
@@ -581,11 +688,14 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
                   </div>
 
                   <GoogleMapView
-                    origin={originCoords || { lat: 38.7223, lng: -9.1485, title: departAddress || 'Partida' }}
-                    destination={destCoords || { lat: 38.7675, lng: -9.0988, title: destinationAddress || 'Destino' }}
+                    origin={originCoords ? { ...originCoords, title: departAddress || (isEn ? 'Origin' : 'Partida') } : null}
+                    destination={destCoords ? { ...destCoords, title: destinationAddress || (isEn ? 'Destination' : 'Destino') } : null}
+                    transitMode={transitMode}
                     height="190px"
                     zoom={12}
                     showTraffic={true}
+                    language={language}
+                    onRouteComputed={handleMapRouteComputed}
                   />
                 </div>
 
@@ -640,15 +750,15 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
                         >
                           <div className="flex flex-wrap items-center justify-between gap-1.5 text-[#0284C7] dark:text-[#38BDF8]">
                             <span className="font-bold text-[11px] flex items-center gap-1 min-w-0">
-                              <Car size={13} className="shrink-0" />
+                              <ModeIcon size={13} className="shrink-0" />
                               <span className="break-words">{language === 'en' ? 'TRAVELING (DEPARTLY)' : 'EM DESLOCAÇÃO (DEPARTLY)'}</span>
                             </span>
                             <span className="font-bold text-xs whitespace-nowrap shrink-0">{calculatedDeparture} - {scheduledTime}</span>
                           </div>
                           <p className="text-[10px] text-sky-800 dark:text-sky-300 font-sans break-words">
                             {language === 'en'
-                              ? `Auto block: ${travelTimeMin}m drive + ${bufferMin}m safety buffer.`
-                              : `Bloqueio automático: ${travelTimeMin}m condução + ${bufferMin}m margem de segurança.`}
+                              ? `Auto block: ${effectiveTravelMin}m (${modeMeta.label}) + ${bufferMin}m safety buffer.`
+                              : `Bloqueio automático: ${effectiveTravelMin}m (${modeMeta.label}) + ${bufferMin}m margem de segurança.`}
                           </p>
                         </motion.div>
 

@@ -221,21 +221,30 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
                 {[
                   {
                     id: 'car' as const,
-                    title: 'Automóvel Pessoal / Empresa',
-                    desc: 'Telemetria em tempo real com desvios dinâmicos de tráfego e acidentes.',
+                    title: initialProfile.language === 'en' ? 'Car / Motorcycle' : 'Carro/Mota',
+                    desc:
+                      initialProfile.language === 'en'
+                        ? 'Road driving telemetry with real-time traffic conditions and dynamic routing.'
+                        : 'Telemetria rodoviária em tempo real com desvios dinâmicos de tráfego e acidentes.',
                     icon: <Car size={24} />,
                   },
                   {
-                    id: 'motorcycle' as const,
-                    title: 'Motociclo / Scooter',
-                    desc: 'Previsões otimizadas para fluidez urbana e tempos de viagem mais estáveis.',
-                    icon: <Bike size={24} />,
+                    id: 'metro' as const,
+                    title: initialProfile.language === 'en' ? 'Public Transit' : 'Transportes Públicos',
+                    desc:
+                      initialProfile.language === 'en'
+                        ? 'Metro, rail, and bus routes crossed with live schedules and walking transfers.'
+                        : 'Metro, comboio e autocarro com horários ao vivo e tempo a pé até à estação.',
+                    icon: <Train size={24} />,
                   },
                   {
-                    id: 'metro' as const,
-                    title: 'Metro & Transportes Urbanos',
-                    desc: 'Cruzamento com horários de carruagens e tempo a pé até à estação.',
-                    icon: <Train size={24} />,
+                    id: 'motorcycle' as const,
+                    title: initialProfile.language === 'en' ? 'Bicycle' : 'Bicicleta',
+                    desc:
+                      initialProfile.language === 'en'
+                        ? 'Cycleways and urban paths optimized for predictable cycling travel times.'
+                        : 'Ciclovias e percursos urbanos otimizados para deslocações de bicicleta.',
+                    icon: <Bike size={24} />,
                   },
                 ].map((mode) => (
                   <button

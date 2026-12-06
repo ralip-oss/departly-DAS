@@ -10,7 +10,6 @@ import {
   Sparkles,
   Lock,
   ChevronRight,
-  Eye,
   CheckCircle2,
   LogIn,
   UserPlus,
@@ -22,6 +21,7 @@ import {
 import { Toggle, BufferSlider, Button, FloatingInput } from '../components/UIComponents';
 import { GoogleSignInButton } from '../components/GoogleSignInButton';
 import { translations } from '../i18n';
+import { TRANSIT_MODE_OPTIONS } from '../utils/transitMode';
 import {
   isValidUsernameFormat,
   loadUserProfileFromFirestore,
@@ -35,8 +35,6 @@ interface ProfileSettingsScreenProps {
   onLogout?: () => void;
   timeOfDay: TimeOfDay;
   onChangeTimeOfDay: (time: TimeOfDay) => void;
-  onToggleDemoState: (stateType: 'empty' | 'loading' | 'error' | 'none') => void;
-  currentDemoState: 'empty' | 'loading' | 'error' | 'none';
   gmailConnectedEmail?: string | null;
   onConnectGmail?: () => Promise<void>;
   onDisconnectGmail?: () => void;
@@ -50,8 +48,6 @@ export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
   onLogout,
   timeOfDay,
   onChangeTimeOfDay,
-  onToggleDemoState,
-  currentDemoState,
   gmailConnectedEmail,
   onConnectGmail,
   onDisconnectGmail,
@@ -466,6 +462,34 @@ export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
           language={profile.language}
         />
 
+        {/* Default Transport Mode */}
+        <div className="space-y-1.5 pt-1">
+          <span className="font-mono-telemetry text-xs font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wider block">
+            {isEn ? 'Default Transport Mode' : 'Modo de Transporte Padrão'}
+          </span>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {TRANSIT_MODE_OPTIONS.map((mode) => {
+              const Icon = mode.icon;
+              const isSelected = (profile.primaryTransitMode || 'car') === mode.id;
+              return (
+                <button
+                  key={mode.id}
+                  type="button"
+                  onClick={() => onUpdateProfile({ primaryTransitMode: mode.id })}
+                  className={`p-3 rounded-xl border text-left text-xs font-medium transition-all flex items-center gap-2 ${
+                    isSelected
+                      ? 'bg-sky-50 dark:bg-sky-950/60 border-[#29B6F6] text-[#0284C7] dark:text-[#38BDF8] font-bold'
+                      : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  <Icon size={15} className="shrink-0" />
+                  <span className="truncate">{isEn ? mode.labelEn : mode.labelPt}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         {/* Voice AI Tone */}
         <div className="space-y-1.5 pt-1">
           <span className="font-mono-telemetry text-xs font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wider block">
@@ -551,47 +575,6 @@ export const ProfileSettingsScreen: React.FC<ProfileSettingsScreenProps> = ({
               </p>
             </button>
           ))}
-        </div>
-      </div>
-
-      {/* ESTADOS ESPECIAIS (LOADING / EMPTY / ERROR) */}
-      <div className="p-5 rounded-3xl bg-white dark:bg-[#10192A] border border-[#E1E6F0] dark:border-[#243248] shadow-sm space-y-3">
-        <div className="flex items-center gap-2">
-          <Eye size={16} className="text-[#29B6F6]" />
-          <h3 className="font-headline font-bold text-base text-[#0F172A] dark:text-white">
-            {t.stateSimTitle}
-          </h3>
-        </div>
-
-        <div className="flex flex-wrap gap-2 pt-1">
-          <Button
-            variant={currentDemoState === 'none' ? 'primary' : 'secondary'}
-            size="sm"
-            onClick={() => onToggleDemoState('none')}
-          >
-            {t.stateNormal}
-          </Button>
-          <Button
-            variant={currentDemoState === 'loading' ? 'primary' : 'secondary'}
-            size="sm"
-            onClick={() => onToggleDemoState('loading')}
-          >
-            {t.stateLoading}
-          </Button>
-          <Button
-            variant={currentDemoState === 'empty' ? 'primary' : 'secondary'}
-            size="sm"
-            onClick={() => onToggleDemoState('empty')}
-          >
-            {t.stateEmpty}
-          </Button>
-          <Button
-            variant={currentDemoState === 'error' ? 'urgent' : 'secondary'}
-            size="sm"
-            onClick={() => onToggleDemoState('error')}
-          >
-            {t.stateError}
-          </Button>
         </div>
       </div>
 

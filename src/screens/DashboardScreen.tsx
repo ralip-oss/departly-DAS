@@ -30,6 +30,7 @@ import { translations } from '../i18n';
 import { GoogleMapView } from '../components/GoogleMapView';
 import { ArrivalPredictionWidget } from '../components/ArrivalPredictionWidget';
 import { formatDuration } from '../utils/formatTime';
+import { getTransitModeMeta, sortPendingTripsChronologically } from '../utils/transitMode';
 import { Trash2 } from 'lucide-react';
 
 interface DashboardScreenProps {
@@ -63,13 +64,13 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
 
   const hasTrips = trips.length > 0;
 
-  // Imminent departure: ALWAYS sort upcoming trips by earliest departure/scheduled time
-  const sortedUpcoming = [...trips.filter((t) => t.status === 'upcoming')].sort((a, b) => {
-    const [aH, aM] = (a.departureTime || a.scheduledTime).split(':').map(Number);
-    const [bH, bM] = (b.departureTime || b.scheduledTime).split(':').map(Number);
-    return aH * 60 + aM - (bH * 60 + bM);
-  });
-  const activeTrip = sortedUpcoming[0] || trips[0];
+  // Imminent departure: ALWAYS sort active/pending trips chronologically (never fall back to completed trips)
+  const sortedPending = sortPendingTripsChronologically(trips);
+  const activeTrip = sortedPending[0] || null;
+  const activeModeMeta = activeTrip
+    ? getTransitModeMeta(activeTrip.transitMode, profile.language)
+    : null;
+  const ActiveModeIcon = activeModeMeta?.icon;
 
   // Dynamic real-time calculation of departure countdown (minute precision)
   const currentMinuteStamp = Math.floor(currentTime.getTime() / 60000);
@@ -83,12 +84,21 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
       })()
     : 0;
 
-  // Filtered trips
-  const filteredTrips = trips.filter((t) => {
-    if (filter === 'pending') return t.status !== 'completed';
-    if (filter === 'completed') return t.status === 'completed';
-    return true;
-  });
+  // Filtered trips sorted chronologically
+  const filteredTrips = [...trips]
+    .filter((t) => {
+      if (filter === 'pending') return t.status !== 'completed';
+      if (filter === 'completed') return t.status === 'completed';
+      return true;
+    })
+    .sort((a, b) => {
+      const aCompleted = a.status === 'completed' ? 1 : 0;
+      const bCompleted = b.status === 'completed' ? 1 : 0;
+      if (aCompleted !== bCompleted) return aCompleted - bCompleted;
+      const [aH, aM] = (a.scheduledTime || '23:59').split(':').map(Number);
+      const [bH, bM] = (b.scheduledTime || '23:59').split(':').map(Number);
+      return aH * 60 + aM - (bH * 60 + bM);
+    });
 
   const handleRefresh = () => {
     setIsRefreshing(true);
@@ -102,22 +112,24 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   const userGreetingName = isGuest ? '' : `, ${profile.name.split(' ')[0]}`;
   const t = translations[profile.language || 'pt'];
 
+  const hasPendingTrips = sortedPending.length > 0;
+
   // Time-of-day contextual content
   const timeContent = {
     morning: {
       tag: isEn ? 'MORNING LAUNCHPAD // 08:00 - 12:00' : 'LAUNCHPAD MATINAL // 08:00 - 12:00',
       greeting: `${isEn ? 'Good morning' : 'Bom dia'}${userGreetingName}`,
-      summary: hasTrips
-        ? (isEn ? `1st Recommended departure at ${activeTrip?.departureTime || '09:30'}. Lisbon corridors clear.` : `1ª Partida recomendada às ${activeTrip?.departureTime || '09:30'}. Corredores de Lisboa fluídos.`)
-        : (isEn ? 'No scheduled trips for this morning. Clear skies and protected calendar.' : 'Sem viagens agendadas para esta manhã. Céu limpo e agenda protegida.'),
+      summary: hasPendingTrips && activeTrip
+        ? (isEn ? `1st Recommended departure at ${activeTrip.departureTime}. Corridors monitored.` : `1ª Partida recomendada às ${activeTrip.departureTime}. Corredores monitorizados.`)
+        : (isEn ? 'No pending departures for this morning. Clear skies and protected calendar.' : 'Sem partidas pendentes para esta manhã. Céu limpo e agenda protegida.'),
       heroMetricLabel: isEn ? 'NEXT DEPARTURE WINDOW' : 'PRÓXIMA JANELA DE PARTIDA',
       tip: isEn ? 'Departly calculates departure in real time based on traffic.' : 'O Departly calcula a hora de saída em tempo real com base no trânsito.',
     },
     afternoon: {
       tag: isEn ? 'ACTIVE TRAFFIC RADAR // 12:00 - 18:00' : 'CONTROLO DE TRÁFEGO ATIVO // 12:00 - 18:00',
       greeting: `${isEn ? 'Good afternoon' : 'Boa tarde'}${userGreetingName}`,
-      summary: hasTrips
-        ? (isEn ? `${trips.length} meetings with physical addresses. Traffic picking up on main arteries.` : `${trips.length} reuniões com morada física. Trânsito a intensificar nos eixos urbanos.`)
+      summary: hasPendingTrips
+        ? (isEn ? `${sortedPending.length} pending meeting(s) with real-time monitoring.` : `${sortedPending.length} reunião(ões) pendente(s) com monitorização em tempo real.`)
         : (isEn ? 'Zero pending departures for this afternoon. Ready to add new trips.' : 'Zero partidas pendentes para esta tarde. Pronto para adicionar novos trajetos.'),
       heroMetricLabel: isEn ? 'IMMINENT DEPARTURE WINDOW' : 'JANELA DE PARTIDA IMINENTE',
       tip: isEn ? 'In case of road delays, use Voice AI to alert clients hands-free.' : 'Em caso de imprevisto na estrada, use o Voicebot IA para avisar clientes.',
@@ -125,9 +137,9 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
     evening: {
       tag: isEn ? 'DAILY DEBRIEF & PRE-BUFFER // 18:00 - 23:00' : 'DEBRIEF DIÁRIO & PRÉ-BUFFER // 18:00 - 23:00',
       greeting: `${isEn ? 'Good evening' : 'Boa noite'}${userGreetingName}`,
-      summary: hasTrips
-        ? (isEn ? 'All trips today completed with guaranteed punctuality.' : 'Todas as deslocações de hoje concluídas com pontualidade assegurada.')
-        : (isEn ? 'Schedule clear. Plan tomorrow trips to inject travel blocks.' : 'Agenda desimpedida. Planeie os trajetos de amanhã para injetar blocos de viagem.'),
+      summary: hasPendingTrips && activeTrip
+        ? (isEn ? `Next departure at ${activeTrip.departureTime} (${activeTrip.title}).` : `Próxima saída às ${activeTrip.departureTime} (${activeTrip.title}).`)
+        : (isEn ? 'Zero pending departures. Schedule clear for tomorrow planning.' : 'Zero partidas pendentes. Agenda desimpedida para planear amanhã.'),
       heroMetricLabel: isEn ? 'OPERATIONAL STATUS' : 'ESTADO OPERACIONAL',
       tip: isEn ? 'Invisible calendar blocking prevents overlapping calls.' : 'O bloqueio invisível de calendário previne chamadas sobrepostas.',
     },
@@ -194,9 +206,9 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
       />
 
       {/* =========================================================
-          HERO CARD: ACTIVE TRIP OR CLEAN EMPTY RADAR
+          HERO CARD: NEXT PENDING TRIP OR CLEAN EMPTY RADAR
           ========================================================= */}
-      {hasTrips && activeTrip ? (
+      {activeTrip ? (
         <div className="relative overflow-hidden rounded-3xl bg-white dark:bg-[#10192A] border border-[#E1E6F0] dark:border-[#243248] p-4 sm:p-5 shadow-sm flex flex-col gap-4">
           {/* Subtle Ambient Radial Glow */}
           <div className="absolute -top-16 -right-16 w-48 h-48 bg-[#29B6F6]/10 dark:bg-[#29B6F6]/5 rounded-full blur-2xl pointer-events-none" />
@@ -270,8 +282,9 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
           {/* Transit Breakdown Numbers */}
           <div className="grid grid-cols-3 gap-1 p-2 sm:p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center">
             <div className="min-w-0 px-0.5">
-              <span className="font-mono-telemetry text-[9px] text-slate-400 block uppercase truncate">
-                {t.travelTime}
+              <span className="font-mono-telemetry text-[9px] text-slate-400 uppercase inline-flex items-center justify-center gap-1 max-w-full truncate">
+                {ActiveModeIcon && <ActiveModeIcon size={10} className="shrink-0 text-[#0284C7]" />}
+                <span className="truncate">{activeModeMeta?.shortLabel || t.travelTime}</span>
               </span>
               <span className="font-mono-telemetry font-bold text-[11px] sm:text-xs text-[#0F172A] dark:text-white block break-words">
                 {formatDuration(activeTrip.travelTimeMin)}
@@ -297,10 +310,20 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
 
           {/* Live Google Map Preview */}
           <GoogleMapView
-            origin={activeTrip.originCoordinates || { lat: 38.7223, lng: -9.1485, title: activeTrip.originAddress }}
-            destination={activeTrip.destinationCoordinates || { lat: 38.7675, lng: -9.0988, title: activeTrip.destinationAddress }}
+            origin={
+              activeTrip.originCoordinates
+                ? { ...activeTrip.originCoordinates, title: activeTrip.originAddress }
+                : null
+            }
+            destination={
+              activeTrip.destinationCoordinates
+                ? { ...activeTrip.destinationCoordinates, title: activeTrip.destinationAddress }
+                : null
+            }
+            transitMode={activeTrip.transitMode}
             height="150px"
             theme={profile.theme}
+            language={profile.language}
           />
 
           {/* Action Buttons in Thumb Zone */}
@@ -411,6 +434,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
           <div className="space-y-2">
             {filteredTrips.map((trip) => {
               const isCompleted = trip.status === 'completed';
+              const tripModeMeta = getTransitModeMeta(trip.transitMode, profile.language);
               return (
                 <div
                   key={trip.id}
@@ -431,7 +455,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                         {trip.title}
                       </h4>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {trip.destinationAddress}
+                        {tripModeMeta.shortLabel} · {formatDuration(trip.travelTimeMin)} · {trip.destinationAddress}
                       </p>
                     </div>
                   </div>

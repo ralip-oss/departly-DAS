@@ -28,6 +28,7 @@ import { GoogleMapView } from '../components/GoogleMapView';
 import { RecipientManager } from '../components/RecipientManager';
 import { translations } from '../i18n';
 import { formatDuration } from '../utils/formatTime';
+import { getTransitModeMeta } from '../utils/transitMode';
 
 interface TripDetailModalProps {
   trip: TripEvent | null;
@@ -141,6 +142,8 @@ export const TripDetailModal: React.FC<TripDetailModalProps> = ({
 
   const isCompleted = trip.status === 'completed';
   const hasDelay = liveTrafficSeverity === 'heavy';
+  const modeMeta = getTransitModeMeta(trip.transitMode, language);
+  const ModeIcon = modeMeta.icon;
 
   return (
     <AnimatePresence>
@@ -370,8 +373,8 @@ export const TripDetailModal: React.FC<TripDetailModalProps> = ({
                 <div className="flex justify-center pt-2.5">
                   <div className="inline-flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 max-w-full px-3 py-1.5 rounded-2xl sm:rounded-full bg-white dark:bg-[#131D2E] border border-slate-300 dark:border-slate-600 shadow-sm font-mono-telemetry text-[11px] sm:text-xs font-semibold text-slate-700 dark:text-slate-300 text-center">
                     <span className="inline-flex items-center gap-1 whitespace-nowrap">
-                      <Car size={13} className="text-[#0284C7] shrink-0" />
-                      <span>{formatDuration(trip.travelTimeMin)} {isEn ? 'drive' : 'viagem'}</span>
+                      <ModeIcon size={13} className="text-[#0284C7] shrink-0" />
+                      <span>{formatDuration(trip.travelTimeMin)} · {modeMeta.label}</span>
                     </span>
                     <span className="text-slate-400">·</span>
                     <span className="text-[#0284C7] dark:text-[#38BDF8] whitespace-nowrap">
@@ -388,10 +391,20 @@ export const TripDetailModal: React.FC<TripDetailModalProps> = ({
                 {t.googleMapCorridorTitle}
               </span>
               <GoogleMapView
-                origin={trip.originCoordinates || { lat: 38.7223, lng: -9.1485, title: trip.originAddress }}
-                destination={trip.destinationCoordinates || { lat: 38.7675, lng: -9.0988, title: trip.destinationAddress }}
+                origin={
+                  trip.originCoordinates
+                    ? { ...trip.originCoordinates, title: trip.originAddress }
+                    : null
+                }
+                destination={
+                  trip.destinationCoordinates
+                    ? { ...trip.destinationCoordinates, title: trip.destinationAddress }
+                    : null
+                }
+                transitMode={trip.transitMode}
                 height="210px"
                 theme={theme}
+                language={language}
               />
             </div>
 

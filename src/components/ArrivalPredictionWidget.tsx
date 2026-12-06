@@ -21,6 +21,7 @@ import {
 import { translations } from '../i18n';
 import { formatDuration } from '../utils/formatTime';
 import { computeTripLiveEta } from '../utils/etaCalculator';
+import { getTransitModeMeta } from '../utils/transitMode';
 
 interface ArrivalPredictionWidgetProps {
   trip: TripEvent | null;
@@ -95,6 +96,17 @@ export const ArrivalPredictionWidget: React.FC<ArrivalPredictionWidgetProps> = (
     isUserLate,
   } = computeTripLiveEta(trip, currentTime);
   const isDelayRisk = computedOffset > 8 || trafficOffsetMin > 8;
+  const modeMeta = getTransitModeMeta(trip.transitMode, language);
+  const ModeIcon = modeMeta.icon;
+  const departureCountdownText = isUserLate
+    ? isEn
+      ? 'LATE'
+      : 'ATRASO'
+    : minutesUntilDeparture > 0
+    ? formatDuration(minutesUntilDeparture)
+    : isEn
+    ? 'NOW'
+    : 'AGORA';
 
   return (
     <div className="relative overflow-hidden p-4 sm:p-5 rounded-3xl bg-gradient-to-br from-white via-white to-sky-50/50 dark:from-[#10192A] dark:via-[#10192A] dark:to-[#0A1220] border border-[#E1E6F0] dark:border-[#243248] shadow-sm space-y-3.5 select-none transition-all">
@@ -152,31 +164,27 @@ export const ArrivalPredictionWidget: React.FC<ArrivalPredictionWidgetProps> = (
           </p>
         </div>
 
-        {/* Dynamic Departure Countdown Strip (Stacked cleanly inside the card so it never clips on phone screens) */}
+        {/* Dynamic Departure Countdown Strip: Left = SAÍDA EM <countdown>, Right = Às <HH:MM> */}
         <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-2 rounded-2xl bg-slate-50/90 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 min-w-0">
           <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
             <span className="font-mono-telemetry text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold whitespace-nowrap">
-              {isEn ? 'DEPARTURE IN' : 'SAÍDA EM'}
+              {isEn ? 'DEPART IN' : 'SAÍDA EM'}
             </span>
-            <span className="font-mono-telemetry text-[11px] text-slate-400 dark:text-slate-500 whitespace-nowrap">
-              · {isEn ? `At ${trip.departureTime}` : `Às ${trip.departureTime}`}
+            <span
+              className={`font-mono-telemetry font-bold text-sm sm:text-base leading-tight whitespace-nowrap ${
+                isUserLate
+                  ? 'text-rose-600 dark:text-rose-400 animate-pulse'
+                  : minutesUntilDeparture <= 15
+                  ? 'text-[#FF6B57] animate-pulse'
+                  : 'text-[#0284C7] dark:text-[#38BDF8]'
+              }`}
+            >
+              {departureCountdownText}
             </span>
           </div>
 
-          <span
-            className={`font-mono-telemetry font-bold text-sm sm:text-base leading-tight shrink-0 whitespace-nowrap ${
-              isUserLate
-                ? 'text-rose-600 dark:text-rose-400 animate-pulse'
-                : minutesUntilDeparture <= 15
-                ? 'text-[#FF6B57] animate-pulse'
-                : 'text-[#0284C7] dark:text-[#38BDF8]'
-            }`}
-          >
-            {isUserLate
-              ? (isEn ? 'LATE' : 'ATRASO')
-              : minutesUntilDeparture > 0
-              ? (minutesUntilDeparture >= 60 ? formatDuration(minutesUntilDeparture) : `${minutesUntilDeparture}m`)
-              : (isEn ? 'NOW' : 'AGORA')}
+          <span className="font-mono-telemetry font-semibold text-xs sm:text-sm text-slate-600 dark:text-slate-300 shrink-0 whitespace-nowrap">
+            {isEn ? `At ${trip.departureTime}` : `Às ${trip.departureTime}`}
           </span>
         </div>
       </div>
@@ -185,15 +193,16 @@ export const ArrivalPredictionWidget: React.FC<ArrivalPredictionWidgetProps> = (
       <div className="grid grid-cols-3 gap-1.5 p-2 sm:p-2.5 rounded-2xl bg-white dark:bg-[#131D2E] border border-slate-200 dark:border-slate-800 text-center font-mono-telemetry">
         <div className="min-w-0 px-0.5">
           <span className="text-[9px] text-slate-400 block uppercase truncate">
-            {isEn ? 'Matrix Dist' : 'Distância'}
+            {isEn ? 'Distance' : 'Distância'}
           </span>
           <span className="font-bold text-[11px] sm:text-xs text-[#0F172A] dark:text-white block break-words">
             {trip.distanceKm} km
           </span>
         </div>
         <div className="min-w-0 px-1 border-x border-slate-200 dark:border-slate-800">
-          <span className="text-[9px] text-[#0284C7] dark:text-[#38BDF8] block uppercase font-semibold truncate">
-            {isEn ? 'Live Drive' : 'Condução'}
+          <span className="text-[9px] text-[#0284C7] dark:text-[#38BDF8] font-semibold truncate inline-flex items-center justify-center gap-1 max-w-full">
+            <ModeIcon size={10} className="shrink-0" />
+            <span className="truncate uppercase">{modeMeta.shortLabel}</span>
           </span>
           <span className="font-bold text-[11px] sm:text-xs text-[#0284C7] dark:text-[#38BDF8] block break-words">
             {formatDuration(liveDriveDurationMin)}
