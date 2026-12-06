@@ -1,23 +1,35 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Mail,
+  Mic,
+  Square,
   X,
   Send,
   AlertTriangle,
   Clock,
   Sparkles,
   CheckCircle2,
-  ShieldCheck,
   RefreshCw,
+  Keyboard,
+  RotateCcw,
+  Users,
 } from 'lucide-react';
-import { TripEvent, TripAttendee, AppLanguage } from '../types';
+import {
+  TripEvent,
+  TripAttendee,
+  AppLanguage,
+  UserProfile,
+  VoiceAIDispatchState,
+  VoiceHUDStep,
+  VoiceInterpretIntent,
+  VoiceInterpretResponse,
+} from '../types';
 import { Button } from './UIComponents';
 import { RecipientManager } from './RecipientManager';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { computeTripLiveEta } from '../utils/etaCalculator';
 import {
-  buildPortugueseLateEmail,
   canSendLateWarningForTrip,
   extractValidRecipients,
   getGmailAccessToken,
@@ -29,6 +41,7 @@ interface VoiceAIDispatchHUDProps {
   targetTrip: TripEvent;
   currentTime?: Date;
   senderName?: string;
+  voiceTone?: UserProfile['voiceTone'];
   language?: AppLanguage;
   gmailConnectedEmail?: string | null;
   onConnectGmail?: () => Promise<void>;
@@ -39,8 +52,74 @@ interface VoiceAIDispatchHUDProps {
     customSubject: string;
     customBody: string;
     enableAutoWarning: boolean;
+    voiceDelayMin?: number;
+    reason?: string;
+    targetRecipients?: TripAttendee[];
   }) => Promise<{ sentAt: string; delayMin: number; recipientCount: number }>;
   onDispatchSuccess?: (tripId: string, delayMin: number, message: string) => void;
+}
+
+type VoiceStatus = VoiceAIDispatchState['status'];
+
+function computeArrivalTime(
+  scheduledTime: string,
+  voiceDelayMin: number | null,
+  liveEtaStr: string
+): string {
+  if (voiceDelayMin !== null && voiceDelayMin > 0) {
+    const [h, m] = (scheduledTime || '').split(':').map(Number);
+    if (!isNaN(h) && !isNaN(m)) {
+      const totalMins = (h * 60 + m + Math.round(voiceDelayMin)) % 1440;
+      const etaH = String(Math.floor(totalMins / 60)).padStart(2, '0');
+      const etaM = String(totalMins % 60).padStart(2, '0');
+      return `${etaH}:${etaM}`;
+    }
+  }
+  return liveEtaStr;
+}
+
+function getSpeechRecognitionCtor(): any {
+  if (typeof window === 'undefined') return undefined;
+  return (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+}
+
+function getSupportedRecordingMimeType(): string {
+  if (typeof window === 'undefined' || typeof window.MediaRecorder === 'undefined') {
+    return '';
+  }
+  const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+  if (typeof window.MediaRecorder.isTypeSupported === 'function') {
+    const match = candidates.find((t) => window.MediaRecorder.isTypeSupported(t));
+    if (match) return match;
+  }
+  return '';
+}
+
+function mapSpeechErrorMessage(errorCode: string, isEn: boolean): string {
+  switch (errorCode) {
+    case 'not-allowed':
+      return isEn
+        ? 'Microphone permission was denied. Click the lock or microphone icon in your browser address bar, allow microphone access, and try again — or type your message below.'
+        : 'A permissão do microfone foi recusada. Clique no ícone de cadeado ou microfone na barra de endereço do navegador, selecione "Permitir" e tente novamente — ou escreva abaixo.';
+    case 'service-not-allowed':
+      return isEn
+        ? 'Browser speech recognition service is blocked or not allowed. Allow microphone permissions in your browser settings or type your instruction below.'
+        : 'O serviço de reconhecimento de voz do navegador não é permitido neste contexto. Permita o acesso ao microfone nas definições do navegador ou escreva abaixo.';
+    case 'audio-capture':
+      return isEn
+        ? 'No microphone was found or audio capture failed. Check your device microphone or type below.'
+        : 'Nenhum microfone encontrado ou falha na captura de áudio. Verifique o microfone ou escreva abaixo.';
+    case 'network':
+      return isEn
+        ? 'Network error during speech recognition. Check your internet connection or type your instruction below.'
+        : 'Erro de rede no reconhecimento de voz. Verifique a ligação à internet ou escreva abaixo.';
+    case 'no-speech':
+      return isEn ? 'No speech detected.' : 'Nenhuma fala detetada.';
+    default:
+      return isEn
+        ? 'Could not capture voice audio. Please try again or type instead.'
+        : 'Não foi possível captar áudio de voz. Tente novamente ou escreva em alternativa.';
+  }
 }
 
 export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
@@ -49,6 +128,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
   targetTrip,
   currentTime = new Date(),
   senderName = '',
+  voiceTone = 'Empathetic & Professional',
   language = 'pt',
   gmailConnectedEmail = null,
   onConnectGmail,
@@ -59,16 +139,47 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
   const isEn = language === 'en';
   const isTempTrip = targetTrip.id === 'temp-trip';
 
-  const { etaStr, delayMin, isLateByEta } = computeTripLiveEta(targetTrip, currentTime);
+  const { etaStr: liveEtaStr, delayMin: liveDelayMin } = computeTripLiveEta(
+    targetTrip,
+    currentTime
+  );
   const validRecipients = extractValidRecipients(targetTrip.attendees);
-  const sendCheck = canSendLateWarningForTrip(targetTrip, delayMin);
   const hasGmailToken = Boolean(getGmailAccessToken() || gmailConnectedEmail);
 
-  const [step, setStep] = useState<'configure' | 'sent'>('configure');
-  const [autoArm, setAutoArm] = useState<boolean>(Boolean(targetTrip.autoAiWarningEnabled ?? true));
-  const [hasManualEdit, setHasManualEdit] = useState(false);
+  const speechSupported = Boolean(getSpeechRecognitionCtor());
+  const mediaRecorderSupported =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices?.getUserMedia) &&
+    typeof window !== 'undefined' &&
+    typeof window.MediaRecorder !== 'undefined';
+
+  // HUD step & status strictly following spec:
+  // Step order: 'voice' -> 'configure' -> 'sent'
+  // Status values from VoiceAIDispatchState: 'idle' | 'listening' | 'analyzing' | 'preview' | 'sent'
+  const [step, setStep] = useState<VoiceHUDStep>('voice');
+  const [status, setStatus] = useState<VoiceStatus>('idle');
+
+  // Voice capture state
+  const [transcript, setTranscript] = useState('');
+  const [typedText, setTypedText] = useState('');
+  const [showTextFallback, setShowTextFallback] = useState(
+    !speechSupported && !mediaRecorderSupported
+  );
+  const [captureError, setCaptureError] = useState<string | null>(null);
+  const [noSpeechDetected, setNoSpeechDetected] = useState(false);
+
+  // Interpretation & review state ('configure')
+  const [voiceIntent, setVoiceIntent] = useState<VoiceInterpretIntent>('unknown');
+  const [delayMinutes, setDelayMinutes] = useState<number | null>(null);
+  const [reason, setReason] = useState<string | null>(null);
+  const [confidence, setConfidence] = useState<number>(0);
+  const [clarification, setClarification] = useState<string | null>(null);
+  const [selectedRecipientEmails, setSelectedRecipientEmails] = useState<string[]>([]);
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
+  const [autoArm, setAutoArm] = useState<boolean>(false);
+
+  // Sending / auth feedback
   const [isConnectingGmail, setIsConnectingGmail] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
@@ -79,45 +190,641 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     recipientCount: number;
   } | null>(null);
 
-  // Reset modal state on open or trip change
+  // Refs to prevent infinite loops and ensure full hardware cleanup
+  const isOpenRef = useRef(isOpen);
+  isOpenRef.current = isOpen;
+  const stepRef = useRef(step);
+  stepRef.current = step;
+  const isMountedRef = useRef(true);
+
+  const isListeningRef = useRef(false);
+  const isManualAbortRef = useRef(false);
+  const hadErrorRef = useRef(false);
+  const transcriptRef = useRef('');
+  const recognitionRef = useRef<any>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const maxDurationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const analyzeAbortRef = useRef<AbortController | null>(null);
+
+  const clearTimers = () => {
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+    if (maxDurationTimerRef.current) {
+      clearTimeout(maxDurationTimerRef.current);
+      maxDurationTimerRef.current = null;
+    }
+  };
+
+  const stopMediaTracks = () => {
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      });
+      mediaStreamRef.current = null;
+    }
+  };
+
+  const cleanupCapture = () => {
+    isManualAbortRef.current = true;
+    clearTimers();
+    isListeningRef.current = false;
+
+    if (recognitionRef.current) {
+      const rec = recognitionRef.current;
+      recognitionRef.current = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.abort();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (mediaRecorderRef.current) {
+      const recorder = mediaRecorderRef.current;
+      mediaRecorderRef.current = null;
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      recorder.onerror = null;
+      try {
+        if (recorder.state !== 'inactive') {
+          recorder.stop();
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    stopMediaTracks();
+    audioChunksRef.current = [];
+
+    if (analyzeAbortRef.current) {
+      analyzeAbortRef.current.abort();
+      analyzeAbortRef.current = null;
+    }
+  };
+
   useEffect(() => {
-    if (!isOpen || !targetTrip) return;
-    setStep('configure');
-    setAutoArm(targetTrip.autoAiWarningEnabled ?? true);
-    setHasManualEdit(false);
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      cleanupCapture();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Reset all voice state when HUD opens or closes (never start listening on open)
+  useEffect(() => {
+    cleanupCapture();
+
+    if (!isOpen) {
+      setStep('voice');
+      setStatus('idle');
+      return;
+    }
+
+    const SpeechCtor = getSpeechRecognitionCtor();
+    const hasRec =
+      typeof navigator !== 'undefined' &&
+      Boolean(navigator.mediaDevices?.getUserMedia) &&
+      typeof window !== 'undefined' &&
+      typeof window.MediaRecorder !== 'undefined';
+
+    setStep('voice');
+    setStatus('idle');
+    setTranscript('');
+    transcriptRef.current = '';
+    setTypedText('');
+    setShowTextFallback(!SpeechCtor && !hasRec);
+    setCaptureError(null);
+    setNoSpeechDetected(false);
+
+    setVoiceIntent('unknown');
+    setDelayMinutes(null);
+    setReason(null);
+    setConfidence(0);
+    setClarification(null);
+    setSelectedRecipientEmails(validRecipients.map((r) => r.email));
+    setSubject('');
+    setBody('');
+    setAutoArm(false);
+
     setConnectError(null);
     setSendError(targetTrip.lastEmailError || null);
     setSentResult(null);
-
-    const previewDelay = delayMin > 0 ? delayMin : 10;
-    const draft = buildPortugueseLateEmail({
-      trip: targetTrip,
-      etaStr,
-      delayMin: previewDelay,
-      senderName,
-      isUpdate: targetTrip.lastNotifiedDelayMin !== undefined,
-    });
-    setSubject(draft.subject);
-    setBody(draft.body);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, targetTrip.id]);
 
-  // Keep preview text fresh with live ETA / attendees unless manually edited
+  // Also clean up capture whenever step changes away from 'voice'
   useEffect(() => {
-    if (!isOpen || hasManualEdit) return;
-    const previewDelay = delayMin > 0 ? delayMin : 10;
-    const draft = buildPortugueseLateEmail({
-      trip: targetTrip,
-      etaStr,
-      delayMin: previewDelay,
-      senderName,
-      isUpdate: targetTrip.lastNotifiedDelayMin !== undefined,
-    });
-    setSubject(draft.subject);
-    setBody(draft.body);
-  }, [isOpen, hasManualEdit, etaStr, delayMin, senderName, targetTrip]);
+    if (step !== 'voice') {
+      isManualAbortRef.current = true;
+      clearTimers();
+      isListeningRef.current = false;
+      if (recognitionRef.current) {
+        const rec = recognitionRef.current;
+        recognitionRef.current = null;
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+        try {
+          rec.abort();
+        } catch {
+          // ignore
+        }
+      }
+      if (mediaRecorderRef.current) {
+        const recorder = mediaRecorderRef.current;
+        mediaRecorderRef.current = null;
+        recorder.ondataavailable = null;
+        recorder.onstop = null;
+        recorder.onerror = null;
+        try {
+          if (recorder.state !== 'inactive') {
+            recorder.stop();
+          }
+        } catch {
+          // ignore
+        }
+      }
+      stopMediaTracks();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step]);
 
-  if (!isOpen) return null;
+  // Keep selectedRecipientEmails valid if user edits recipients in configure step
+  useEffect(() => {
+    const validSet = new Set(validRecipients.map((r) => r.email.toLowerCase()));
+    setSelectedRecipientEmails((prev) => {
+      const kept = prev.filter((e) => validSet.has(e.toLowerCase()));
+      if (kept.length === 0 && validRecipients.length > 0 && prev.length === 0) {
+        return validRecipients.map((r) => r.email);
+      }
+      return kept;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetTrip.attendees]);
+
+  const analyzeWithServer = async (input: {
+    transcript?: string;
+    audioBase64?: string;
+    mimeType?: string;
+  }) => {
+    if (!isOpenRef.current || !isMountedRef.current) return;
+
+    setStatus('analyzing');
+    setCaptureError(null);
+    setNoSpeechDetected(false);
+
+    const controller = new AbortController();
+    analyzeAbortRef.current = controller;
+    const clientTimeout = setTimeout(() => controller.abort(), 21500);
+
+    try {
+      const response = await fetch('/api/voice-interpret', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          transcript: input.transcript,
+          audioBase64: input.audioBase64,
+          mimeType: input.mimeType,
+          language,
+          trip: {
+            title: targetTrip.title,
+            scheduledTime: targetTrip.scheduledTime,
+            liveEtaStr,
+            liveDelayMin: liveDelayMin > 0 ? liveDelayMin : 0,
+            recipients: targetTrip.attendees.map((a) => ({
+              name: a.name,
+              ...(a.nickname ? { nickname: a.nickname } : {}),
+            })),
+            senderName:
+              senderName && senderName !== 'Guest Account' ? senderName : 'Condutor',
+            voiceTone,
+          },
+        }),
+      });
+
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const errMsg =
+          typeof payload?.error === 'string' && payload.error
+            ? payload.error
+            : isEn
+            ? 'Failed to interpret voice command.'
+            : 'Falha ao interpretar o comando de voz.';
+        throw new Error(errMsg);
+      }
+
+      if (!isOpenRef.current || !isMountedRef.current) return;
+
+      const parsed = payload as VoiceInterpretResponse;
+      const finalTranscript = (parsed.transcript || input.transcript || '').trim();
+
+      if (!finalTranscript) {
+        setStatus('idle');
+        setNoSpeechDetected(true);
+        setStep('voice');
+        return;
+      }
+
+      setTranscript(finalTranscript);
+      setVoiceIntent(parsed.intent || 'unknown');
+      setDelayMinutes(
+        typeof parsed.delayMin === 'number' && parsed.delayMin > 0
+          ? Math.round(parsed.delayMin)
+          : null
+      );
+      setReason(parsed.reason || null);
+      setConfidence(
+        typeof parsed.confidence === 'number' ? Math.min(1, Math.max(0, parsed.confidence)) : 0.5
+      );
+      setClarification(parsed.clarification || null);
+      setSubject(parsed.subject || '');
+      setBody(parsed.body || '');
+
+      const currentValid = extractValidRecipients(targetTrip.attendees);
+      if (Array.isArray(parsed.targetNicknames) && parsed.targetNicknames.length > 0) {
+        const needleSet = parsed.targetNicknames.map((n) => n.trim().toLowerCase());
+        const matched = currentValid.filter((r) => {
+          const nick = (r.nickname || '').trim().toLowerCase();
+          const name = (r.name || '').trim().toLowerCase();
+          return needleSet.some(
+            (needle) =>
+              (nick && (nick === needle || nick.includes(needle) || needle.includes(nick))) ||
+              (name && (name === needle || name.includes(needle) || needle.includes(name)))
+          );
+        });
+        setSelectedRecipientEmails(
+          matched.length > 0
+            ? matched.map((r) => r.email)
+            : currentValid.map((r) => r.email)
+        );
+      } else {
+        setSelectedRecipientEmails(currentValid.map((r) => r.email));
+      }
+
+      setStep('configure');
+      setStatus('preview');
+    } catch (err) {
+      if (!isOpenRef.current || !isMountedRef.current) return;
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      if (isAbort && isManualAbortRef.current) {
+        return;
+      }
+      setStatus('idle');
+      setStep('voice');
+      setCaptureError(
+        err instanceof Error
+          ? err.message
+          : isEn
+          ? 'Could not analyze voice instruction.'
+          : 'Não foi possível analisar a instrução de voz.'
+      );
+    } finally {
+      clearTimeout(clientTimeout);
+      analyzeAbortRef.current = null;
+    }
+  };
+
+  const stopActiveCapture = () => {
+    clearTimers();
+    isListeningRef.current = false;
+
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        stopMediaTracks();
+        setStatus('idle');
+      }
+    } else {
+      stopMediaTracks();
+      setStatus('idle');
+    }
+  };
+
+  const startWebSpeechCapture = () => {
+    const SpeechCtor = getSpeechRecognitionCtor();
+    if (!SpeechCtor) return;
+
+    // One recognition instance per tap stored in ref; never call start() inside onend or onerror
+    const recognition = new SpeechCtor();
+    recognitionRef.current = recognition;
+    recognition.lang = language === 'en' ? 'en-GB' : 'pt-PT';
+    recognition.continuous = false;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+
+    transcriptRef.current = '';
+    setTranscript('');
+    hadErrorRef.current = false;
+    isManualAbortRef.current = false;
+    isListeningRef.current = true;
+    setStatus('listening');
+
+    const scheduleSilenceTimeout = () => {
+      if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = setTimeout(() => {
+        if (!isListeningRef.current) return;
+        const words = transcriptRef.current.trim().split(/\s+/).filter(Boolean);
+        if (words.length < 3) {
+          isManualAbortRef.current = true;
+          const activeRec = recognitionRef.current;
+          recognitionRef.current = null;
+          isListeningRef.current = false;
+          if (activeRec) {
+            activeRec.onresult = null;
+            activeRec.onerror = null;
+            activeRec.onend = null;
+            try {
+              activeRec.abort();
+            } catch {
+              // ignore
+            }
+          }
+          setStatus('idle');
+          setNoSpeechDetected(true);
+        }
+      }, 10000);
+    };
+
+    scheduleSilenceTimeout();
+
+    recognition.onresult = (event: any) => {
+      if (!isOpenRef.current || isManualAbortRef.current) return;
+      let combined = '';
+      let hasFinal = false;
+      for (let i = 0; i < event.results.length; i++) {
+        const res = event.results[i];
+        if (res?.[0]?.transcript) {
+          combined += (combined ? ' ' : '') + res[0].transcript;
+        }
+        if (res.isFinal) {
+          hasFinal = true;
+        }
+      }
+      const cleaned = combined.trim();
+      transcriptRef.current = cleaned;
+      setTranscript(cleaned);
+
+      if (hasFinal) {
+        clearTimers();
+        try {
+          recognition.stop();
+        } catch {
+          // ignore
+        }
+      } else if (cleaned.length > 0) {
+        scheduleSilenceTimeout();
+      }
+    };
+
+    recognition.onerror = (event: any) => {
+      clearTimers();
+      isListeningRef.current = false;
+      recognitionRef.current = null;
+      if (isManualAbortRef.current) return;
+
+      hadErrorRef.current = true;
+      const errCode = String(event?.error || 'unknown');
+      setStatus('idle');
+
+      if (errCode === 'no-speech' || errCode === 'aborted') {
+        setNoSpeechDetected(true);
+        return;
+      }
+
+      if (
+        errCode === 'not-allowed' ||
+        errCode === 'service-not-allowed' ||
+        errCode === 'audio-capture' ||
+        errCode === 'network'
+      ) {
+        setShowTextFallback(true);
+      }
+
+      setCaptureError(mapSpeechErrorMessage(errCode, isEn));
+    };
+
+    recognition.onend = () => {
+      clearTimers();
+      isListeningRef.current = false;
+      recognitionRef.current = null;
+      if (isManualAbortRef.current || hadErrorRef.current || !isOpenRef.current) {
+        return;
+      }
+
+      const finalText = transcriptRef.current.trim();
+      const words = finalText.split(/\s+/).filter(Boolean);
+      if (words.length >= 3) {
+        void analyzeWithServer({ transcript: finalText });
+      } else {
+        setStatus('idle');
+        setNoSpeechDetected(true);
+      }
+    };
+
+    try {
+      recognition.start();
+    } catch {
+      clearTimers();
+      isListeningRef.current = false;
+      recognitionRef.current = null;
+      setStatus('idle');
+      setShowTextFallback(true);
+      setCaptureError(mapSpeechErrorMessage('audio-capture', isEn));
+    }
+  };
+
+  const startMediaRecorderCapture = async () => {
+    if (!mediaRecorderSupported) {
+      setShowTextFallback(true);
+      return;
+    }
+
+    isManualAbortRef.current = false;
+    hadErrorRef.current = false;
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err: any) {
+      const name = String(err?.name || '');
+      setStatus('idle');
+      setShowTextFallback(true);
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        setCaptureError(mapSpeechErrorMessage('not-allowed', isEn));
+      } else {
+        setCaptureError(mapSpeechErrorMessage('audio-capture', isEn));
+      }
+      return;
+    }
+
+    if (!isOpenRef.current || !isMountedRef.current || stepRef.current !== 'voice') {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+
+    mediaStreamRef.current = stream;
+    const chosenMimeType = getSupportedRecordingMimeType();
+    audioChunksRef.current = [];
+
+    let recorder: MediaRecorder;
+    try {
+      recorder = chosenMimeType
+        ? new MediaRecorder(stream, { mimeType: chosenMimeType })
+        : new MediaRecorder(stream);
+    } catch {
+      stream.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
+      setStatus('idle');
+      setShowTextFallback(true);
+      setCaptureError(mapSpeechErrorMessage('audio-capture', isEn));
+      return;
+    }
+
+    mediaRecorderRef.current = recorder;
+    isListeningRef.current = true;
+    setStatus('listening');
+
+    maxDurationTimerRef.current = setTimeout(() => {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+    }, 15000);
+
+    recorder.ondataavailable = (event: BlobEvent) => {
+      if (event.data && event.data.size > 0) {
+        audioChunksRef.current.push(event.data);
+      }
+    };
+
+    recorder.onerror = () => {
+      clearTimers();
+      isListeningRef.current = false;
+      mediaRecorderRef.current = null;
+      stopMediaTracks();
+      if (!isManualAbortRef.current) {
+        setStatus('idle');
+        setShowTextFallback(true);
+        setCaptureError(mapSpeechErrorMessage('audio-capture', isEn));
+      }
+    };
+
+    recorder.onstop = () => {
+      clearTimers();
+      isListeningRef.current = false;
+      const mime = recorder.mimeType || chosenMimeType || 'audio/webm';
+      mediaRecorderRef.current = null;
+      stopMediaTracks();
+
+      if (isManualAbortRef.current || !isOpenRef.current) {
+        audioChunksRef.current = [];
+        return;
+      }
+
+      const audioBlob = new Blob(audioChunksRef.current, { type: mime });
+      audioChunksRef.current = [];
+
+      if (audioBlob.size <= 2048) {
+        setStatus('idle');
+        setNoSpeechDetected(true);
+        return;
+      }
+
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (!isOpenRef.current || isManualAbortRef.current) return;
+        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+        const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+        if (!base64) {
+          setStatus('idle');
+          setNoSpeechDetected(true);
+          return;
+        }
+        void analyzeWithServer({ audioBase64: base64, mimeType: mime });
+      };
+      reader.readAsDataURL(audioBlob);
+    };
+
+    recorder.start(250);
+  };
+
+  const handleMicTap = () => {
+    if (status === 'analyzing') return;
+    if (isListeningRef.current) {
+      stopActiveCapture();
+      return;
+    }
+
+    setCaptureError(null);
+    setNoSpeechDetected(false);
+
+    if (speechSupported) {
+      startWebSpeechCapture();
+    } else if (mediaRecorderSupported) {
+      void startMediaRecorderCapture();
+    } else {
+      setShowTextFallback(true);
+    }
+  };
+
+  const handleTextSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = typedText.trim();
+    const words = cleaned.split(/\s+/).filter(Boolean);
+    if (words.length < 3) {
+      setCaptureError(
+        isEn
+          ? 'Please enter at least 3 words describing your delay notice.'
+          : 'Escreva pelo menos 3 palavras a descrever o aviso de atraso.'
+      );
+      return;
+    }
+    cleanupCapture();
+    void analyzeWithServer({ transcript: cleaned });
+  };
+
+  const handleTryAgain = () => {
+    cleanupCapture();
+    setStep('voice');
+    setStatus('idle');
+    setTranscript('');
+    transcriptRef.current = '';
+    setCaptureError(null);
+    setNoSpeechDetected(false);
+    setVoiceIntent('unknown');
+    setDelayMinutes(null);
+    setReason(null);
+    setClarification(null);
+    setSendError(null);
+  };
 
   const handleConnectGoogle = async () => {
     if (!onConnectGmail) return;
@@ -133,45 +840,75 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     }
   };
 
-  const handleConfirmSubmit = async () => {
+  const toggleRecipientSelection = (email: string) => {
+    setSelectedRecipientEmails((prev) => {
+      const exists = prev.some((e) => e.toLowerCase() === email.toLowerCase());
+      if (exists) {
+        return prev.filter((e) => e.toLowerCase() !== email.toLowerCase());
+      }
+      return [...prev, email];
+    });
+  };
+
+  const chosenRecipients = validRecipients.filter((r) =>
+    selectedRecipientEmails.some((sel) => sel.toLowerCase() === r.email.toLowerCase())
+  );
+
+  const computedArrivalStr = computeArrivalTime(
+    targetTrip.scheduledTime,
+    delayMinutes,
+    liveEtaStr
+  );
+
+  const effectiveDelayForRule = delayMinutes ?? 0;
+  const sendRuleCheck = canSendLateWarningForTrip(
+    targetTrip,
+    liveDelayMin,
+    effectiveDelayForRule > 0 ? effectiveDelayForRule : undefined
+  );
+
+  const canConfirmAndSend =
+    voiceIntent === 'notify_delay' &&
+    delayMinutes !== null &&
+    delayMinutes > 0 &&
+    !isSending &&
+    !isTempTrip;
+
+  const handleConfirmSend = async () => {
     setSendError(null);
+
+    if (voiceIntent !== 'notify_delay' || delayMinutes === null || delayMinutes <= 0) {
+      return;
+    }
 
     if (isTempTrip) {
       setSendError(
         isEn
-          ? 'Create a trip first to configure and send Gmail warnings.'
-          : 'Crie primeiro um trajeto para configurar e enviar avisos pelo Gmail.'
+          ? 'Create a trip first before sending a Gmail warning.'
+          : 'Crie primeiro um trajeto antes de enviar um aviso pelo Gmail.'
       );
       return;
     }
 
-    if (validRecipients.length === 0) {
+    if (chosenRecipients.length === 0) {
       setSendError(
         isEn
-          ? 'Add at least one valid recipient email before confirming.'
-          : 'Adicione pelo menos um endereço de e-mail válido nos destinatários.'
+          ? 'Select or add at least one valid recipient email.'
+          : 'Selecione ou adicione pelo menos um endereço de e-mail válido.'
       );
       return;
     }
 
-    // If user enabled auto-arm and either ETA hasn't passed or send rule blocks duplicate (<10m delta)
-    if (!isLateByEta || !sendCheck.allowed) {
-      if (onToggleAutoAiWarning) {
-        onToggleAutoAiWarning(targetTrip.id, autoArm);
-      }
-      if (autoArm && !hasGmailToken) {
-        setSendError(
-          isEn
-            ? 'Auto-warning saved, but please Sign in with Google so Gmail can send automatically.'
-            : 'Aviso IA guardado, mas inicie sessão com o Google para permitir o envio automático pelo Gmail.'
-        );
-        return;
-      }
-      onClose();
+    if (!sendRuleCheck.allowed) {
+      setSendError(
+        sendRuleCheck.reason ||
+          (isEn
+            ? 'Email already sent for this delay tier.'
+            : 'Aviso já enviado para este nível de atraso.')
+      );
       return;
     }
 
-    // ETA is past meeting time and sending is allowed by 1x / >=10m rule
     if (!hasGmailToken) {
       setSendError(
         isEn
@@ -190,9 +927,13 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
         customSubject: subject,
         customBody: body,
         enableAutoWarning: autoArm,
+        voiceDelayMin: delayMinutes,
+        reason: reason || undefined,
+        targetRecipients: chosenRecipients,
       });
       setSentResult(res);
       setStep('sent');
+      setStatus('sent');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setSendError(msg || 'Falha ao enviar email pelo Gmail.');
@@ -201,7 +942,42 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     }
   };
 
-  const displaySentTime = sentResult?.sentAt || targetTrip.lastEmailSentAt;
+  if (!isOpen) return null;
+
+  const statusBadge = (() => {
+    if (status === 'listening') {
+      return {
+        label: isEn ? 'Listening' : 'A escutar',
+        cls: 'bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-300 border-rose-200 dark:border-rose-800',
+        dotCls: 'bg-rose-500 animate-ping',
+      };
+    }
+    if (status === 'analyzing') {
+      return {
+        label: isEn ? 'Analyzing' : 'A analisar',
+        cls: 'bg-sky-50 dark:bg-sky-950/60 text-[#0284C7] dark:text-[#38BDF8] border-sky-200 dark:border-sky-800',
+        dotCls: 'bg-[#0284C7] animate-pulse',
+      };
+    }
+    if (status === 'sent') {
+      return {
+        label: isEn ? 'Sent' : 'Enviado',
+        cls: 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800',
+        dotCls: 'bg-emerald-500',
+      };
+    }
+    return {
+      label: isEn ? 'Ready' : 'Pronto',
+      cls: 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700',
+      dotCls: 'bg-emerald-500',
+    };
+  })();
+
+  const handleCloseModal = () => {
+    if (isSending) return;
+    cleanupCapture();
+    onClose();
+  };
 
   return (
     <AnimatePresence>
@@ -212,7 +988,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           className="fixed inset-0 bg-[#070D18]/85 backdrop-blur-md"
-          onClick={() => !isSending && onClose()}
+          onClick={handleCloseModal}
         />
 
         {/* Modal Container */}
@@ -227,11 +1003,11 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
           <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 dark:border-slate-800/80 flex items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-900/60">
             <div className="flex items-center gap-2.5 min-w-0 flex-1">
               <div className="w-8 h-8 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-[#FF6B57] flex items-center justify-center shrink-0">
-                <Mail size={16} />
+                <Mic size={16} />
               </div>
               <div className="min-w-0 flex-1">
                 <span className="font-mono-telemetry text-[11px] sm:text-xs font-bold text-slate-800 dark:text-slate-200 tracking-wider uppercase block truncate">
-                  {isEn ? 'AVISO IA // GMAIL LATE DISPATCH' : 'AVISO IA // ENVIO AUTOMÁTICO GMAIL'}
+                  {isEn ? 'AVISO IA // VOICE DISPATCH' : 'AVISO IA // COMANDO DE VOZ'}
                 </span>
                 <span className="text-[10px] text-slate-500 dark:text-slate-400 block font-mono-telemetry truncate">
                   {targetTrip.title} · {targetTrip.scheduledTime}
@@ -239,83 +1015,341 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onClose}
-              disabled={isSending}
-              className="min-w-[40px] min-h-[40px] shrink-0 flex items-center justify-center rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-white transition-colors"
-              aria-label="Fechar"
-            >
-              <X size={20} />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span
+                className={`px-2.5 py-0.5 rounded-full border font-mono-telemetry text-[10px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap ${statusBadge.cls}`}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${statusBadge.dotCls}`} />
+                {statusBadge.label}
+              </span>
+
+              <button
+                type="button"
+                onClick={handleCloseModal}
+                disabled={isSending}
+                className="min-w-[40px] min-h-[40px] shrink-0 flex items-center justify-center rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-white transition-colors"
+                aria-label={isEn ? 'Close' : 'Fechar'}
+              >
+                <X size={20} />
+              </button>
+            </div>
           </div>
 
           {/* Body Content */}
           <div className="p-4 sm:p-6 overflow-y-auto flex-1 flex flex-col gap-4">
-            {step === 'configure' && (
-              <>
-                {/* Live ETA vs Meeting Time Banner */}
-                <div
-                  className={`p-3.5 rounded-2xl border flex flex-wrap items-start sm:items-center justify-between gap-2.5 ${
-                    isLateByEta
-                      ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800/60'
-                      : 'bg-sky-50 dark:bg-sky-950/40 border-sky-200 dark:border-sky-800/60'
-                  }`}
-                >
-                  <div className="flex items-start gap-3 min-w-0 flex-1">
-                    <div
-                      className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                        isLateByEta
-                          ? 'bg-rose-100 dark:bg-rose-900/60 text-rose-600'
-                          : 'bg-sky-100 dark:bg-sky-900/60 text-[#0284C7] dark:text-[#38BDF8]'
-                      }`}
-                    >
-                      {isLateByEta ? <AlertTriangle size={20} /> : <Clock size={20} />}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <span
-                        className={`font-mono-telemetry text-xs font-bold block break-words ${
-                          isLateByEta
-                            ? 'text-rose-700 dark:text-rose-400'
-                            : 'text-[#0284C7] dark:text-[#38BDF8]'
+            {/* STEP 1: VOICE CAPTURE */}
+            {step === 'voice' && (
+              <div className="flex flex-col items-center text-center space-y-4 py-2">
+                {status !== 'analyzing' ? (
+                  <>
+                    {/* Large Mic Button (starts listening ONLY on tap) */}
+                    <div className="relative w-32 h-32 flex items-center justify-center my-1">
+                      {status === 'listening' && (
+                        <>
+                          <motion.div
+                            animate={{ scale: [1, 1.3, 1], opacity: [0.35, 0.7, 0.35] }}
+                            transition={{ repeat: Infinity, duration: 1.5 }}
+                            className="absolute inset-0 rounded-full bg-[#FF6B57]/30 blur-xl"
+                          />
+                          <motion.div
+                            animate={{ scale: [1, 1.15, 1] }}
+                            transition={{ repeat: Infinity, duration: 1.1 }}
+                            className="absolute inset-2 rounded-full border-2 border-[#FF6B57]/50"
+                          />
+                        </>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={handleMicTap}
+                        aria-label={
+                          status === 'listening'
+                            ? isEn
+                              ? 'Stop listening'
+                              : 'Parar captura'
+                            : isEn
+                            ? 'Tap microphone to speak'
+                            : 'Tocar no microfone para falar'
+                        }
+                        className={`relative z-10 w-24 h-24 rounded-full text-white flex items-center justify-center shadow-xl transition-all active:scale-95 ${
+                          status === 'listening'
+                            ? 'bg-gradient-to-tr from-rose-600 to-[#FF6B57] shadow-rose-500/35 ring-4 ring-rose-500/20'
+                            : 'bg-gradient-to-tr from-[#0284C7] to-[#29B6F6] shadow-[#29B6F6]/30 hover:scale-105'
                         }`}
                       >
-                        {isLateByEta
-                          ? isEn
-                            ? `ESTIMATED DELAY: +${delayMin} MINUTES`
-                            : `ATRASO PREVISTO: +${delayMin} MINUTOS`
-                          : isEn
-                          ? 'CURRENTLY ON TIME (ETA ≤ MEETING)'
-                          : 'DENTRO DO HORÁRIO (ETA ≤ REUNIÃO)'}
-                      </span>
-                      <span className="text-[11px] text-slate-600 dark:text-slate-300 break-words">
-                        {isEn
-                          ? `Predicted arrival (ETA): ${etaStr} · Original time: ${targetTrip.scheduledTime}`
-                          : `Nova chegada (ETA): ${etaStr} · Hora original: ${targetTrip.scheduledTime}`}
-                      </span>
+                        {status === 'listening' ? <Square size={28} /> : <Mic size={36} />}
+                      </button>
                     </div>
-                  </div>
-                </div>
 
-                {/* Sent Status Banner (if already sent previously for this trip) */}
-                {displaySentTime && (
-                  <div className="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-mono-telemetry text-emerald-700 dark:text-emerald-300 space-y-1">
-                    <div className="flex items-center gap-2 font-bold">
-                      <CheckCircle2 size={15} className="shrink-0" />
-                      <span>Email enviado às {displaySentTime}</span>
-                      {targetTrip.lastNotifiedDelayMin !== undefined && (
-                        <span>(+{targetTrip.lastNotifiedDelayMin} min)</span>
+                    {/* Waveform animation while listening */}
+                    {status === 'listening' && (
+                      <div className="flex items-center justify-center gap-1.5 h-10">
+                        {[20, 38, 18, 46, 28, 52, 22, 42, 30, 48, 18, 34].map((h, i) => (
+                          <motion.div
+                            key={i}
+                            animate={{ height: [h * 0.3, h, h * 0.35] }}
+                            transition={{
+                              repeat: Infinity,
+                              duration: 0.55 + (i % 3) * 0.18,
+                              delay: i * 0.04,
+                            }}
+                            className="w-1.5 rounded-full bg-[#29B6F6]"
+                          />
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="space-y-1">
+                      <h3 className="font-headline font-bold text-xl text-[#0F172A] dark:text-[#F8FAFC]">
+                        {status === 'listening'
+                          ? isEn
+                            ? 'Listening... Tap to Stop'
+                            : 'A escutar... Toque para parar'
+                          : isEn
+                          ? 'Tap the mic to dictate a delay notice'
+                          : 'Toque no microfone para ditar o aviso'}
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
+                        {isEn
+                          ? 'E.g., "Tell the client I will arrive 15 minutes late due to an accident."'
+                          : 'Ex.: "Avisa o cliente que vou chegar 15 minutos atrasado por causa de um acidente."'}
+                      </p>
+                    </div>
+
+                    {/* Live transcript preview box under the mic */}
+                    {(status === 'listening' || transcript) && (
+                      <div className="w-full p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-left">
+                        <span className="font-mono-telemetry text-[10px] text-slate-400 uppercase tracking-wider block mb-1">
+                          {isEn ? 'LIVE TRANSCRIPT' : 'TRANSCRIÇÃO EM TEMPO REAL'}
+                        </span>
+                        <p className="font-body text-sm text-[#0F172A] dark:text-slate-200 italic min-h-[24px] break-words">
+                          {transcript ||
+                            (status === 'listening' && !speechSupported
+                              ? isEn
+                                ? 'Recording audio...'
+                                : 'A gravar áudio...'
+                              : isEn
+                              ? 'Waiting for speech...'
+                              : 'A aguardar fala...')}
+                        </p>
+                      </div>
+                    )}
+
+                    {/* No speech detected notice + Try again */}
+                    {noSpeechDetected && (
+                      <div className="w-full p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-left space-y-2.5">
+                        <div className="flex items-start gap-2 text-amber-800 dark:text-amber-300 text-xs font-medium">
+                          <AlertTriangle size={16} className="shrink-0 mt-0.5" />
+                          <span>
+                            {isEn
+                              ? 'No speech detected. Speak clearly for at least 3 words and try again.'
+                              : 'Sem fala detetada. Fale claramente pelo menos 3 palavras e tente novamente.'}
+                          </span>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          icon={<RotateCcw size={14} />}
+                          onClick={handleTryAgain}
+                        >
+                          {isEn ? 'Try again' : 'Tentar novamente'}
+                        </Button>
+                      </div>
+                    )}
+
+                    {/* Mic Permission / Capture Error Banner */}
+                    {captureError && (
+                      <div className="w-full p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-left space-y-2.5">
+                        <div className="flex items-start gap-2 text-rose-700 dark:text-rose-300 text-xs font-medium leading-relaxed">
+                          <AlertTriangle size={16} className="shrink-0 mt-0.5" />
+                          <span className="break-words min-w-0">{captureError}</span>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          icon={<RotateCcw size={14} />}
+                          onClick={handleTryAgain}
+                        >
+                          {isEn ? 'Try again' : 'Tentar novamente'}
+                        </Button>
+                      </div>
+                    )}
+
+                    {/* Visible "Type instead" link in every case + optional text input */}
+                    <div className="w-full pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isListeningRef.current) {
+                            cleanupCapture();
+                            setStatus('idle');
+                          }
+                          setShowTextFallback((v) => !v);
+                        }}
+                        className="text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8] hover:underline inline-flex items-center gap-1.5"
+                      >
+                        <Keyboard size={13} />
+                        <span>{isEn ? 'Type instead' : 'Escrever em alternativa'}</span>
+                      </button>
+
+                      {showTextFallback && (
+                        <form onSubmit={handleTextSubmit} className="mt-3 space-y-2 text-left">
+                          <textarea
+                            value={typedText}
+                            onChange={(e) => setTypedText(e.target.value)}
+                            rows={3}
+                            placeholder={
+                              isEn
+                                ? 'Type your delay instruction (e.g. "I will be 15 minutes late due to traffic")'
+                                : 'Escreva a sua instrução (ex.: "Avisa o cliente que vou chegar 15 minutos atrasado por trânsito")'
+                            }
+                            className="w-full p-3 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-[#0F172A] dark:text-white placeholder:text-slate-400 outline-none focus:border-[#29B6F6]"
+                          />
+                          <Button
+                            type="submit"
+                            variant="primary"
+                            size="sm"
+                            icon={<Sparkles size={14} />}
+                            className="w-full"
+                          >
+                            {isEn ? 'Analyze Instruction' : 'Analisar Instrução'}
+                          </Button>
+                        </form>
                       )}
                     </div>
-                    {!sendCheck.allowed && isLateByEta && sendCheck.reason && (
-                      <p className="text-[11px] opacity-90 font-sans leading-snug">
-                        {sendCheck.reason}
+                  </>
+                ) : (
+                  /* ANALYZING STATE */
+                  <div className="flex flex-col items-center justify-center py-10 space-y-4">
+                    <div className="relative w-24 h-24 flex items-center justify-center">
+                      <RefreshCw size={40} className="text-[#29B6F6] animate-spin" />
+                    </div>
+                    <div className="space-y-1">
+                      <h3 className="font-headline font-bold text-lg text-[#0F172A] dark:text-[#F8FAFC]">
+                        {isEn
+                          ? 'Interpreting speech with Gemini AI...'
+                          : 'A interpretar comando com IA...'}
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm">
+                        {isEn
+                          ? 'Extracting spoken delay, reason, target recipients and drafting PT-PT notice.'
+                          : 'A extrair atraso falado, motivo, destinatários e a redigir aviso em PT-PT.'}
                       </p>
+                    </div>
+                    {transcript && (
+                      <div className="w-full p-3 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs italic text-slate-600 dark:text-slate-300">
+                        &ldquo;{transcript}&rdquo;
+                      </div>
                     )}
                   </div>
                 )}
+              </div>
+            )}
 
-                {/* Error Banner if sending or connection failed */}
+            {/* STEP 2: REVIEW & CONFIRM (configure) */}
+            {step === 'configure' && (
+              <>
+                {/* Clarification or Unknown Intent Warning + Try Again */}
+                {(voiceIntent === 'unknown' || Boolean(clarification)) && (
+                  <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2.5">
+                    <div className="flex items-start gap-2.5 text-amber-800 dark:text-amber-200 text-xs">
+                      <AlertTriangle size={16} className="shrink-0 mt-0.5" />
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <span className="font-mono-telemetry font-bold uppercase text-[10px] block">
+                          {isEn ? 'CLARIFICATION NEEDED' : 'ESCLARECIMENTO NECESSÁRIO'}
+                        </span>
+                        <p className="leading-snug break-words">
+                          {clarification ||
+                            (isEn
+                              ? 'Could not detect a clear delay notice. Please try again.'
+                              : 'Não foi possível detetar um aviso de atraso claro. Tente novamente.')}
+                        </p>
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      icon={<RotateCcw size={14} />}
+                      onClick={handleTryAgain}
+                    >
+                      {isEn ? 'Try again' : 'Tentar novamente'}
+                    </Button>
+                  </div>
+                )}
+
+                {/* Interpreted Metrics Grid: Delay, Reason, Arrival, Confidence */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center font-mono-telemetry">
+                  <div className="p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 min-w-0">
+                    <span className="text-[9px] text-slate-400 uppercase block">
+                      {isEn ? 'Delay' : 'Atraso'}
+                    </span>
+                    <span
+                      className={`font-bold text-sm block mt-0.5 ${
+                        delayMinutes && delayMinutes > 0
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {delayMinutes && delayMinutes > 0 ? `+${delayMinutes} min` : '—'}
+                    </span>
+                  </div>
+
+                  <div className="p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 min-w-0">
+                    <span className="text-[9px] text-slate-400 uppercase block">
+                      {isEn ? 'New ETA' : 'Chegada'}
+                    </span>
+                    <span className="font-bold text-sm text-[#0284C7] dark:text-[#38BDF8] block mt-0.5">
+                      {computedArrivalStr}
+                    </span>
+                  </div>
+
+                  <div className="p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 min-w-0">
+                    <span className="text-[9px] text-slate-400 uppercase block">
+                      {isEn ? 'Reason' : 'Motivo'}
+                    </span>
+                    <span className="font-bold text-xs text-[#0F172A] dark:text-white block mt-0.5 truncate">
+                      {reason || (isEn ? 'None' : 'Não indicado')}
+                    </span>
+                  </div>
+
+                  <div className="p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 min-w-0">
+                    <span className="text-[9px] text-slate-400 uppercase block">
+                      {isEn ? 'Confidence' : 'Confiança'}
+                    </span>
+                    <span className="font-bold text-sm text-emerald-600 dark:text-emerald-400 block mt-0.5">
+                      {Math.round(confidence * 100)}%
+                    </span>
+                  </div>
+                </div>
+
+                {/* Editable Transcript */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-mono-telemetry uppercase tracking-wider font-bold text-slate-600 dark:text-slate-300">
+                      {isEn ? 'Captured Transcript' : 'Transcrição Captada'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleTryAgain}
+                      className="text-[11px] font-semibold text-[#0284C7] dark:text-[#38BDF8] hover:underline inline-flex items-center gap-1"
+                    >
+                      <RotateCcw size={11} />
+                      <span>{isEn ? 'Record again' : 'Gravar de novo'}</span>
+                    </button>
+                  </div>
+                  <textarea
+                    value={transcript}
+                    onChange={(e) => setTranscript(e.target.value)}
+                    rows={2}
+                    aria-label={isEn ? 'Editable transcript' : 'Transcrição editável'}
+                    className="w-full p-3 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-[#0F172A] dark:text-slate-200 outline-none focus:border-[#29B6F6]"
+                  />
+                </div>
+
+                {/* Error Banner */}
                 {(sendError || connectError) && (
                   <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2">
                     <AlertTriangle size={16} className="shrink-0 mt-0.5" />
@@ -326,9 +1360,10 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
                 )}
 
                 {/* Gmail Account Authorization Card */}
-                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-mono-telemetry text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider">
+                    <span className="font-mono-telemetry text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
+                      <Mail size={13} className="text-[#FF6B57]" />
                       {isEn ? 'Sender Gmail Account' : 'Conta Gmail de Envio'}
                     </span>
                     {hasGmailToken && (
@@ -338,12 +1373,12 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
                     )}
                   </div>
 
-                  {!hasGmailToken ? (
+                  {!hasGmailToken && (
                     <div className="space-y-2">
                       <p className="text-xs text-slate-500 dark:text-slate-400 leading-snug">
                         {isEn
-                          ? 'Sign in with Google so emails are sent from your own Gmail account. Access tokens are never stored in browser storage.'
-                          : 'Inicie sessão com o Google para enviar avisos pela sua própria conta Gmail. O token de acesso fica apenas em memória.'}
+                          ? 'Sign in with Google to send this notice from your own Gmail account.'
+                          : 'Inicie sessão com o Google para enviar este aviso pela sua própria conta Gmail.'}
                       </p>
                       <GoogleSignInButton
                         onClick={() => {
@@ -361,98 +1396,109 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
                         }
                       />
                     </div>
-                  ) : (
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                      <ShieldCheck size={14} className="text-emerald-500 shrink-0" />
-                      <span>
-                        {isEn
-                          ? 'Ready to send directly via your Gmail (token kept strictly in memory).'
-                          : 'Pronto para enviar diretamente pelo seu Gmail (token apenas em memória).'}
-                      </span>
-                    </p>
                   )}
                 </div>
 
-                {/* Multi-Recipient Emails & Nicknames */}
-                <div className="space-y-1.5">
-                  <span className="text-xs font-mono-telemetry uppercase tracking-wider font-bold text-slate-600 dark:text-slate-300 block">
-                    {isEn
-                      ? `Warning Recipients (${validRecipients.length} valid)`
-                      : `Destinatários do Aviso (${validRecipients.length} válido${validRecipients.length === 1 ? '' : 's'})`}
-                  </span>
-                  {onUpdateAttendees && !isTempTrip ? (
+                {/* Recipient Selection + Quick Add */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-mono-telemetry uppercase tracking-wider font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                      <Users size={13} className="text-[#0284C7]" />
+                      <span>
+                        {isEn
+                          ? `Selected Recipients (${chosenRecipients.length}/${validRecipients.length})`
+                          : `Destinatários Selecionados (${chosenRecipients.length}/${validRecipients.length})`}
+                      </span>
+                    </span>
+                    {validRecipients.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedRecipientEmails(validRecipients.map((r) => r.email))
+                        }
+                        className="text-[11px] font-semibold text-[#0284C7] dark:text-[#38BDF8] hover:underline"
+                      >
+                        {isEn ? 'Select all' : 'Selecionar todos'}
+                      </button>
+                    )}
+                  </div>
+
+                  {validRecipients.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {validRecipients.map((r) => {
+                        const checked = selectedRecipientEmails.some(
+                          (e) => e.toLowerCase() === r.email.toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={r.email}
+                            type="button"
+                            onClick={() => toggleRecipientSelection(r.email)}
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-mono-telemetry border transition-all inline-flex items-center gap-1.5 ${
+                              checked
+                                ? 'bg-sky-50 dark:bg-sky-950/60 border-[#29B6F6] text-[#0284C7] dark:text-[#38BDF8] font-bold'
+                                : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            <span>{r.nickname || r.name}</span>
+                            <span className="opacity-70">({r.email})</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {onUpdateAttendees && !isTempTrip && (
                     <RecipientManager
                       recipients={targetTrip.attendees}
                       onChange={(next) => onUpdateAttendees(targetTrip.id, next)}
                       language={language}
                       compact
                     />
-                  ) : (
-                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
-                      {targetTrip.attendees.map((a) => a.email).filter(Boolean).join(', ') ||
-                        (isEn ? 'No recipients configured.' : 'Sem destinatários configurados.')}
-                    </div>
                   )}
                 </div>
 
-                {/* European Portuguese Email Draft Preview */}
+                {/* Editable PT-PT Subject and Body */}
                 <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-mono-telemetry uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5 min-w-0">
-                      <Sparkles size={12} className="text-[#29B6F6] shrink-0" />
-                      <span className="break-words">
-                        {isEn
-                          ? 'Email Preview (European Portuguese)'
-                          : 'Pré-visualização do Email (PT-PT)'}
-                      </span>
+                  <span className="text-xs font-mono-telemetry uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <Sparkles size={12} className="text-[#29B6F6] shrink-0" />
+                    <span>
+                      {isEn
+                        ? 'Email Draft (European Portuguese)'
+                        : 'Rascunho do Email (Português Europeu)'}
                     </span>
-                    {hasManualEdit && (
-                      <button
-                        type="button"
-                        onClick={() => setHasManualEdit(false)}
-                        className="text-[11px] text-[#0284C7] dark:text-[#38BDF8] hover:underline shrink-0 whitespace-nowrap"
-                      >
-                        {isEn ? 'Reset to live ETA' : 'Repor com ETA atual'}
-                      </button>
-                    )}
-                  </div>
+                  </span>
 
                   <div className="p-3.5 sm:p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-body space-y-2 text-slate-700 dark:text-slate-300">
                     <input
                       type="text"
                       value={subject}
-                      onChange={(e) => {
-                        setHasManualEdit(true);
-                        setSubject(e.target.value);
-                      }}
-                      aria-label="Assunto do email"
+                      onChange={(e) => setSubject(e.target.value)}
+                      aria-label={isEn ? 'Email subject' : 'Assunto do email'}
                       className="w-full font-semibold text-slate-900 dark:text-white pb-1.5 border-b border-slate-100 dark:border-slate-800 bg-transparent outline-none"
                     />
                     <textarea
                       value={body}
-                      onChange={(e) => {
-                        setHasManualEdit(true);
-                        setBody(e.target.value);
-                      }}
-                      rows={6}
-                      aria-label="Corpo do email"
+                      onChange={(e) => setBody(e.target.value)}
+                      rows={5}
+                      aria-label={isEn ? 'Email body' : 'Corpo do email'}
                       className="w-full bg-transparent resize-none outline-none font-body text-xs leading-relaxed"
                     />
                   </div>
                 </div>
 
-                {/* Auto-Warning Rule Toggle Card */}
+                {/* Explicit Auto-Warning Toggle (defaults to false) */}
                 <label className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3 cursor-pointer">
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <span className="font-headline font-bold text-xs text-[#0F172A] dark:text-white block">
                       {isEn
-                        ? 'Enable automatic Gmail "Aviso IA" for this meeting'
-                        : 'Ativar Aviso IA automático por Gmail nesta reunião'}
+                        ? 'Enable future automatic Gmail "Aviso IA" updates (≥ 10 min)'
+                        : 'Ativar atualizações automáticas do Aviso IA se o atraso crescer ≥ 10 min'}
                     </span>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
                       {isEn
-                        ? 'Automatically sends to every recipient when ETA passes meeting time. Sends once per trip; updates only if delay increases by 10 minutes or more.'
-                        : 'Envia automaticamente para todos os destinatários quando o ETA passar a hora da reunião. Envia 1 vez por viagem e só atualiza se o atraso aumentar 10 minutos ou mais.'}
+                        ? 'Off by default. When enabled, sends updates automatically only if delay increases by 10 minutes or more.'
+                        : 'Desativado por defeito. Quando ativo, envia atualização automática apenas se o atraso crescer 10 minutos ou mais.'}
                     </p>
                   </div>
                   <input
@@ -463,23 +1509,24 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
                   />
                 </label>
 
-                {/* Explicit Confirmation Actions */}
+                {/* Review Actions */}
                 <div className="flex flex-wrap gap-2.5 pt-1">
                   <Button
                     type="button"
                     variant="secondary"
-                    className="flex-1 min-w-[120px]"
-                    onClick={onClose}
+                    className="flex-1 min-w-[110px]"
+                    onClick={handleTryAgain}
                     disabled={isSending}
                   >
-                    {isEn ? 'Cancel' : 'Cancelar'}
+                    {isEn ? 'Try again' : 'Tentar novamente'}
                   </Button>
 
                   <Button
                     type="button"
-                    variant={isLateByEta && sendCheck.allowed ? 'urgent' : 'primary'}
+                    variant="urgent"
                     className="flex-1 min-w-[160px]"
                     isLoading={isSending}
+                    disabled={!canConfirmAndSend}
                     icon={
                       isSending ? (
                         <RefreshCw size={15} className="animate-spin" />
@@ -488,22 +1535,16 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
                       )
                     }
                     onClick={() => {
-                      void handleConfirmSubmit();
+                      void handleConfirmSend();
                     }}
                   >
-                    {isLateByEta && sendCheck.allowed
-                      ? isEn
-                        ? 'Confirm & Send Gmail'
-                        : 'Confirmar e Enviar Gmail'
-                      : isEn
-                      ? 'Confirm Auto-Warning'
-                      : 'Confirmar Aviso IA'}
+                    {isEn ? 'Confirm & Send' : 'Confirmar e Enviar'}
                   </Button>
                 </div>
               </>
             )}
 
-            {/* Sent Confirmation Screen */}
+            {/* STEP 3: SENT CONFIRMATION (shown ONLY after Gmail returns success) */}
             {step === 'sent' && sentResult && (
               <div className="flex flex-col items-center justify-center py-8 text-center space-y-3">
                 <motion.div
@@ -521,10 +1562,10 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
 
                 <p className="text-sm text-slate-600 dark:text-slate-300 max-w-sm">
                   {isEn
-                    ? `Sent via your Gmail to ${sentResult.recipientCount} recipient(s) notifying a +${sentResult.delayMin} min delay (ETA ${etaStr}).`
-                    : `Enviado através do seu Gmail para ${sentResult.recipientCount} destinatário${
+                    ? `Delivered via your Gmail to ${sentResult.recipientCount} recipient(s) notifying a +${sentResult.delayMin} min delay (ETA ${computedArrivalStr}).`
+                    : `Entregue através do seu Gmail para ${sentResult.recipientCount} destinatário${
                         sentResult.recipientCount === 1 ? '' : 's'
-                      }, a informar atraso de +${sentResult.delayMin} minutos (ETA às ${etaStr}).`}
+                      }, a informar atraso de +${sentResult.delayMin} minutos (ETA às ${computedArrivalStr}).`}
                 </p>
 
                 <div className="pt-2 w-full max-w-xs">
@@ -532,7 +1573,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
                     type="button"
                     variant="primary"
                     className="w-full"
-                    onClick={onClose}
+                    onClick={handleCloseModal}
                   >
                     {isEn ? 'Done' : 'Concluir'}
                   </Button>

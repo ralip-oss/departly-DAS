@@ -511,15 +511,39 @@ export default function App() {
     customSubject?: string;
     customBody?: string;
     enableAutoWarning?: boolean;
+    voiceDelayMin?: number;
+    reason?: string;
+    targetRecipients?: TripAttendee[];
   }) => {
-    const { trip, customSubject, customBody, enableAutoWarning } = params;
+    const {
+      trip,
+      customSubject,
+      customBody,
+      enableAutoWarning,
+      voiceDelayMin,
+      reason,
+      targetRecipients,
+    } = params;
     if (sendingTripsRef.current.has(trip.id)) {
       throw new Error('Envio em curso para esta viagem.');
     }
 
     sendingTripsRef.current.add(trip.id);
     const now = currentTimeRef.current;
-    const { etaStr, delayMin } = computeTripLiveEta(trip, now);
+    const { etaStr: liveEtaStr, delayMin: liveDelayMin } = computeTripLiveEta(trip, now);
+
+    const effectiveEtaStr = (() => {
+      if (voiceDelayMin !== undefined && voiceDelayMin > 0) {
+        const [h, m] = (trip.scheduledTime || '').split(':').map(Number);
+        if (!isNaN(h) && !isNaN(m)) {
+          const totalMins = (h * 60 + m + Math.round(voiceDelayMin)) % 1440;
+          return `${String(Math.floor(totalMins / 60)).padStart(2, '0')}:${String(
+            totalMins % 60
+          ).padStart(2, '0')}`;
+        }
+      }
+      return liveEtaStr;
+    })();
 
     try {
       if (enableAutoWarning !== undefined && enableAutoWarning !== trip.autoAiWarningEnabled) {
@@ -537,12 +561,15 @@ export default function App() {
 
       const result = await sendGmailLateWarning({
         trip,
-        etaStr,
-        delayMin,
+        etaStr: effectiveEtaStr,
+        delayMin: liveDelayMin,
         senderName: profile.name,
         currentTime: now,
         customSubject,
         customBody,
+        voiceDelayMin,
+        reason,
+        targetRecipients,
       });
 
       autoAttemptedDelayRef.current.delete(trip.id);
@@ -575,7 +602,7 @@ export default function App() {
         timestamp: result.sentAt,
         dateGroup: 'Hoje',
         title: `Email enviado às ${result.sentAt}`,
-        message: `Aviso de atraso (+${result.delayMin} min, ETA às ${etaStr}) enviado via Gmail para ${result.recipientCount} destinatário(s) de "${trip.title}".`,
+        message: `Aviso de atraso (+${result.delayMin} min, ETA às ${effectiveEtaStr}) enviado via Gmail para ${result.recipientCount} destinatário(s) de "${trip.title}".`,
         type: 'info',
         read: false,
         tripId: trip.id,
@@ -596,7 +623,8 @@ export default function App() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setGmailConnectedEmail(getConnectedGmailEmail());
-      autoAttemptedDelayRef.current.set(trip.id, delayMin);
+      const effectiveDelayMin = voiceDelayMin !== undefined ? voiceDelayMin : liveDelayMin;
+      autoAttemptedDelayRef.current.set(trip.id, effectiveDelayMin);
 
       setTrips((prev) =>
         prev.map((tr) => (tr.id === trip.id ? { ...tr, lastEmailError: msg } : tr))
@@ -980,6 +1008,7 @@ export default function App() {
                 targetTrip={resolvedHudTrip}
                 currentTime={currentTime}
                 senderName={profile.name}
+                voiceTone={profile.voiceTone}
                 language={profile.language}
                 gmailConnectedEmail={gmailConnectedEmail}
                 onConnectGmail={handleConnectGmail}

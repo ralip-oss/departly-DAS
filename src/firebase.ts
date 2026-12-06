@@ -26,11 +26,14 @@ import firebaseConfig from '../firebase-applet-config.json';
 import { TripEvent, UserProfile } from './types';
 
 const app = initializeApp(firebaseConfig);
-const firestoreDbId =
-  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
-  'ai-studio-departlyreactive-2bf05fa3-f330-43fc-a812-4469e22041f1';
+const firestoreDbId = firebaseConfig.firestoreDatabaseId;
 export const db = getFirestore(app, firestoreDbId);
 export const auth = getAuth(app);
+
+console.info('[Departly Firebase]', {
+  projectId: firebaseConfig.projectId,
+  firestoreDatabaseId: firestoreDbId,
+});
 
 export enum OperationType {
   CREATE = 'create',
@@ -364,6 +367,25 @@ function serializeAttendees(attendees: TripEvent['attendees']) {
 }
 
 function serializeTripForFirestore(uid: string, trip: TripEvent) {
+  const safeScheduledTime = clampString(trip.scheduledTime, 10);
+  const safeDepartureTime = clampString(trip.departureTime, 10);
+  const safeTraffic = ['clear', 'moderate', 'heavy', 'incident'].includes(trip.trafficCondition)
+    ? trip.trafficCondition
+    : 'clear';
+  const safeStatus = ['upcoming', 'depart_now', 'in_transit', 'delayed', 'completed'].includes(
+    trip.status
+  )
+    ? trip.status
+    : 'upcoming';
+  const safeCalendarSource = ['Google Calendar', 'Microsoft 365', 'Apple iCal'].includes(
+    trip.calendarSource
+  )
+    ? trip.calendarSource
+    : 'Google Calendar';
+  const safeTransitMode = ['car', 'metro', 'motorcycle'].includes(trip.transitMode)
+    ? trip.transitMode
+    : 'car';
+
   const base: Record<string, unknown> = {
     id: clampString(trip.id, 128),
     userId: uid,
@@ -372,16 +394,16 @@ function serializeTripForFirestore(uid: string, trip: TripEvent) {
     attendees: serializeAttendees(trip.attendees),
     originAddress: clampString(trip.originAddress, 300) || 'Origem',
     destinationAddress: clampString(trip.destinationAddress, 300) || 'Destino',
-    scheduledTime: clampString(trip.scheduledTime, 10) || '09:00',
+    scheduledTime: safeScheduledTime.length >= 4 ? safeScheduledTime : '09:00',
     durationMin: Math.min(1440, Math.max(0, Number(trip.durationMin) || 60)),
     travelTimeMin: Math.min(1440, Math.max(0, Number(trip.travelTimeMin) || 0)),
     smartBufferMin: Math.min(120, Math.max(0, Number(trip.smartBufferMin) || 0)),
-    departureTime: clampString(trip.departureTime, 10) || '08:30',
-    trafficCondition: trip.trafficCondition || 'clear',
-    status: trip.status || 'upcoming',
-    calendarSource: trip.calendarSource || 'Google Calendar',
+    departureTime: safeDepartureTime.length >= 4 ? safeDepartureTime : '08:30',
+    trafficCondition: safeTraffic,
+    status: safeStatus,
+    calendarSource: safeCalendarSource,
     calendarBlockInjected: Boolean(trip.calendarBlockInjected),
-    transitMode: trip.transitMode || 'car',
+    transitMode: safeTransitMode,
     distanceKm: Math.min(10000, Math.max(0, Number(trip.distanceKm) || 0)),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -392,8 +414,8 @@ function serializeTripForFirestore(uid: string, trip: TripEvent) {
   }
   if (
     trip.originCoordinates &&
-    typeof trip.originCoordinates.lat === 'number' &&
-    typeof trip.originCoordinates.lng === 'number'
+    Number.isFinite(trip.originCoordinates.lat) &&
+    Number.isFinite(trip.originCoordinates.lng)
   ) {
     base.originCoordinates = {
       lat: trip.originCoordinates.lat,
@@ -402,8 +424,8 @@ function serializeTripForFirestore(uid: string, trip: TripEvent) {
   }
   if (
     trip.destinationCoordinates &&
-    typeof trip.destinationCoordinates.lat === 'number' &&
-    typeof trip.destinationCoordinates.lng === 'number'
+    Number.isFinite(trip.destinationCoordinates.lat) &&
+    Number.isFinite(trip.destinationCoordinates.lng)
   ) {
     base.destinationCoordinates = {
       lat: trip.destinationCoordinates.lat,
@@ -413,7 +435,7 @@ function serializeTripForFirestore(uid: string, trip: TripEvent) {
   if (trip.notes) {
     base.notes = clampString(trip.notes, 500);
   }
-  if (typeof trip.delayOffsetMin === 'number') {
+  if (typeof trip.delayOffsetMin === 'number' && Number.isFinite(trip.delayOffsetMin)) {
     base.delayOffsetMin = Math.min(600, Math.max(0, trip.delayOffsetMin));
   }
   if (typeof trip.autoAiWarningEnabled === 'boolean') {
@@ -422,24 +444,122 @@ function serializeTripForFirestore(uid: string, trip: TripEvent) {
   if (trip.lastEmailSentAt !== undefined) {
     base.lastEmailSentAt = clampString(trip.lastEmailSentAt, 16);
   }
-  if (typeof trip.lastNotifiedDelayMin === 'number') {
+  if (typeof trip.lastNotifiedDelayMin === 'number' && Number.isFinite(trip.lastNotifiedDelayMin)) {
     base.lastNotifiedDelayMin = Math.min(1440, Math.max(0, trip.lastNotifiedDelayMin));
   }
   if (trip.lastEmailError !== undefined) {
     base.lastEmailError = clampString(trip.lastEmailError, 300);
   }
-  if (typeof trip.lastEmailRecipientCount === 'number') {
+  if (
+    typeof trip.lastEmailRecipientCount === 'number' &&
+    Number.isFinite(trip.lastEmailRecipientCount)
+  ) {
     base.lastEmailRecipientCount = Math.min(20, Math.max(0, trip.lastEmailRecipientCount));
   }
 
   return base;
 }
 
-export async function saveTripToFirestore(uid: string, trip: TripEvent): Promise<void> {
-  const path = `users/${uid}/trips/${trip.id}`;
+function getPayloadTypesForLog(payload: Record<string, unknown>): Record<string, string> {
+  const summary: Record<string, string> = {};
+  for (const [key, value] of Object.entries(payload)) {
+    if (Array.isArray(value)) {
+      summary[key] = `array(${value.length})`;
+    } else if (value === null) {
+      summary[key] = 'null';
+    } else if (typeof value === 'object') {
+      const ctor = (value as { constructor?: { name?: string } })?.constructor?.name;
+      summary[key] = ctor && ctor !== 'Object' ? `object(${ctor})` : 'object';
+    } else {
+      summary[key] = typeof value;
+    }
+  }
+  return summary;
+}
+
+export async function ensureUserProfileDoc(uid: string): Promise<void> {
+  const userRef = doc(db, 'users', uid);
+  const path = `users/${uid}`;
+
+  let snap;
   try {
-    await setDoc(doc(db, 'users', uid, 'trips', trip.id), serializeTripForFirestore(uid, trip));
+    snap = await getDoc(userRef);
   } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+
+  if (snap.exists()) {
+    return;
+  }
+
+  const currentUser = auth.currentUser;
+  const rawDisplayName = (currentUser?.displayName || '').trim();
+  const rawEmail = (currentUser?.email || '').trim();
+  const emailPrefix = rawEmail.includes('@') ? rawEmail.split('@')[0] : rawEmail;
+  const baseName = rawDisplayName || emailPrefix;
+  const sanitized = baseName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
+  const username = sanitized.length < 3 ? `user_${uid.slice(0, 8)}` : sanitized;
+  const email = rawEmail ? rawEmail.slice(0, 160) : `${username}@departly.app`;
+
+  const defaultProfile: UserProfile = {
+    uid,
+    username,
+    name: username,
+    role: 'Membro Departly',
+    email,
+    avatar: '',
+    defaultBufferMin: 12,
+    primaryTransitMode: 'car',
+    voiceTone: 'Empathetic & Professional',
+    autoSendDelayNotice: false,
+    soundAlerts: true,
+    hapticFeedback: true,
+    themeMode: 'adaptive',
+    theme: 'light',
+    language: 'pt',
+    timeOfDaySimulation: 'afternoon',
+    gdprCompliantData: true,
+    endToEndEncryption: true,
+  };
+
+  try {
+    await setDoc(userRef, {
+      ...buildProfileDocData(uid, username, email, defaultProfile),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function saveTripToFirestore(uid: string, trip: TripEvent): Promise<void> {
+  await ensureUserProfileDoc(uid);
+  const path = `users/${uid}/trips/${trip.id}`;
+  const payload = serializeTripForFirestore(uid, trip);
+
+  let userProfileExists = false;
+  try {
+    const userSnap = await getDoc(doc(db, 'users', uid));
+    userProfileExists = userSnap.exists();
+  } catch {
+    userProfileExists = false;
+  }
+
+  console.info('[Departly Firestore] saveTripToFirestore', {
+    databaseId: firestoreDbId,
+    projectId: firebaseConfig.projectId,
+    uid,
+    userProfileExists,
+  });
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'trips', trip.id), payload);
+  } catch (error) {
+    console.error('[Departly Firestore] saveTripToFirestore error payload types', {
+      keys: Object.keys(payload),
+      valueTypes: getPayloadTypesForLog(payload),
+    });
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
@@ -449,6 +569,7 @@ export async function updateTripFieldsInFirestore(
   tripId: string,
   patch: Partial<TripEvent>
 ): Promise<void> {
+  await ensureUserProfileDoc(uid);
   const path = `users/${uid}/trips/${tripId}`;
   const cleanPatch: Record<string, unknown> = {
     updatedAt: serverTimestamp(),

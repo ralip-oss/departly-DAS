@@ -160,9 +160,12 @@ export function extractValidRecipients(attendees: TripAttendee[]): TripAttendee[
 
 export function canSendLateWarningForTrip(
   trip: TripEvent,
-  delayMin: number
+  delayMin: number,
+  voiceDelayMin?: number
 ): { allowed: boolean; reason?: string } {
-  if (delayMin <= 0) {
+  const effectiveDelay = voiceDelayMin !== undefined ? voiceDelayMin : delayMin;
+
+  if (effectiveDelay <= 0) {
     return {
       allowed: false,
       reason: 'A previsão de chegada (ETA) ainda não ultrapassou a hora da reunião.',
@@ -170,7 +173,7 @@ export function canSendLateWarningForTrip(
   }
 
   if (trip.lastNotifiedDelayMin !== undefined) {
-    const delta = delayMin - trip.lastNotifiedDelayMin;
+    const delta = effectiveDelay - trip.lastNotifiedDelayMin;
     if (delta < 10) {
       return {
         allowed: false,
@@ -190,9 +193,13 @@ export function buildPortugueseLateEmail(params: {
   delayMin: number;
   senderName: string;
   isUpdate?: boolean;
+  reason?: string;
+  targetRecipients?: TripAttendee[];
 }): { subject: string; body: string; recipients: TripAttendee[] } {
-  const { trip, etaStr, delayMin, senderName, isUpdate } = params;
-  const recipients = extractValidRecipients(trip.attendees);
+  const { trip, etaStr, delayMin, senderName, isUpdate, reason, targetRecipients } = params;
+  const recipients = extractValidRecipients(
+    targetRecipients && targetRecipients.length > 0 ? targetRecipients : trip.attendees
+  );
   const safeSender =
     senderName && senderName !== 'Guest Account' ? senderName : 'Participante da reunião';
 
@@ -208,9 +215,13 @@ export function buildPortugueseLateEmail(params: {
     ? `Atualização de atraso — ${trip.title} (${trip.scheduledTime})`
     : `Aviso de atraso — ${trip.title} (${trip.scheduledTime})`;
 
+  const reasonSentence = reason?.trim()
+    ? ` devido a ${reason.trim()}`
+    : '';
+
   const body =
     `${greeting},\n\n` +
-    `Peço desculpa pelo incómodo, mas devo chegar com atraso à reunião "${trip.title}", originalmente marcada para as ${trip.scheduledTime}.\n\n` +
+    `Peço desculpa pelo incómodo, mas devo chegar com atraso à reunião "${trip.title}", originalmente marcada para as ${trip.scheduledTime}${reasonSentence}.\n\n` +
     `A nova hora prevista de chegada (ETA) é às ${etaStr}, o que corresponde a um atraso de ${delayMin} minutos.\n\n` +
     `Obrigado pela compreensão.\n\n` +
     `Com os melhores cumprimentos,\n` +
@@ -247,6 +258,9 @@ export async function sendGmailLateWarning(params: {
   currentTime: Date;
   customSubject?: string;
   customBody?: string;
+  voiceDelayMin?: number;
+  reason?: string;
+  targetRecipients?: TripAttendee[];
 }): Promise<{
   sentAt: string;
   delayMin: number;
@@ -259,9 +273,22 @@ export async function sendGmailLateWarning(params: {
     throw new Error('Sessão Gmail não ligada. Inicie sessão com o Google para enviar emails.');
   }
 
-  const { trip, etaStr, delayMin, senderName, currentTime, customSubject, customBody } = params;
+  const {
+    trip,
+    etaStr,
+    delayMin,
+    senderName,
+    currentTime,
+    customSubject,
+    customBody,
+    voiceDelayMin,
+    reason,
+    targetRecipients,
+  } = params;
 
-  const check = canSendLateWarningForTrip(trip, delayMin);
+  const effectiveDelay = voiceDelayMin !== undefined ? voiceDelayMin : delayMin;
+
+  const check = canSendLateWarningForTrip(trip, delayMin, voiceDelayMin);
   if (!check.allowed) {
     throw new Error(check.reason || 'Envio ignorado pelas regras de atraso.');
   }
@@ -270,9 +297,11 @@ export async function sendGmailLateWarning(params: {
   const draft = buildPortugueseLateEmail({
     trip,
     etaStr,
-    delayMin,
+    delayMin: effectiveDelay,
     senderName,
     isUpdate,
+    reason,
+    targetRecipients,
   });
 
   if (draft.recipients.length === 0) {
@@ -331,7 +360,7 @@ export async function sendGmailLateWarning(params: {
 
   return {
     sentAt,
-    delayMin,
+    delayMin: effectiveDelay,
     recipientCount: draft.recipients.length,
     subject,
     body,

@@ -77,6 +77,44 @@ export interface UserProfile {
   endToEndEncryption: boolean;
 }
 
+export type VoiceHUDStep = 'voice' | 'configure' | 'sent';
+export type VoiceInterpretIntent = 'notify_delay' | 'cancel' | 'unknown';
+
+export interface VoiceInterpretRecipientContext {
+  name: string;
+  nickname?: string;
+}
+
+export interface VoiceInterpretTripContext {
+  title: string;
+  scheduledTime: string;
+  liveEtaStr: string;
+  liveDelayMin: number;
+  recipients: VoiceInterpretRecipientContext[];
+  senderName: string;
+  voiceTone: UserProfile['voiceTone'];
+}
+
+export interface VoiceInterpretRequest {
+  transcript?: string;
+  audioBase64?: string;
+  mimeType?: string;
+  language: AppLanguage;
+  trip: VoiceInterpretTripContext;
+}
+
+export interface VoiceInterpretResponse {
+  transcript: string;
+  intent: VoiceInterpretIntent;
+  delayMin: number | null;
+  reason: string | null;
+  targetNicknames: string[];
+  confidence: number;
+  subject: string;
+  body: string;
+  clarification: string | null;
+}
+
 export interface VoiceAIDispatchState {
   isOpen: boolean;
   isListening: boolean;
