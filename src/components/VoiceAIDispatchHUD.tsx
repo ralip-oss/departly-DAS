@@ -111,8 +111,8 @@ function mapSpeechErrorMessage(errorCode: string, isEn: boolean): string {
         : 'Nenhum microfone encontrado ou falha na captura de áudio. Verifique o microfone ou escreva abaixo.';
     case 'network':
       return isEn
-        ? 'Network error during speech recognition. Check your internet connection or type your instruction below.'
-        : 'Erro de rede no reconhecimento de voz. Verifique a ligação à internet ou escreva abaixo.';
+        ? 'The browser speech recognition service could not connect or was blocked in this browser. Record audio instead, try again, or type your instruction below.'
+        : 'O serviço de reconhecimento de voz do navegador não conseguiu ligar-se ou foi bloqueado. Grave áudio em alternativa, tente novamente ou escreva abaixo.';
     case 'no-speech':
       return isEn ? 'No speech detected.' : 'Nenhuma fala detetada.';
     default:
@@ -160,11 +160,13 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
   const [status, setStatus] = useState<VoiceStatus>('idle');
 
   // Voice capture state
+  const [captureMode, setCaptureMode] = useState<'speech' | 'recorder'>('speech');
   const [transcript, setTranscript] = useState('');
   const [typedText, setTypedText] = useState('');
   const [showTextFallback, setShowTextFallback] = useState(
     !speechSupported && !mediaRecorderSupported
   );
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [noSpeechDetected, setNoSpeechDetected] = useState(false);
 
@@ -200,6 +202,12 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
   const isListeningRef = useRef(false);
   const isManualAbortRef = useRef(false);
   const hadErrorRef = useRef(false);
+  const hasStartedRef = useRef(false);
+  const hasAudioStartedRef = useRef(false);
+  const hasSpeechStartedRef = useRef(false);
+  const hasFinalResultRef = useRef(false);
+  const autoAudioFallbackUsedRef = useRef(false);
+  const preferAudioRecorderRef = useRef(false);
   const transcriptRef = useRef('');
   const recognitionRef = useRef<any>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -208,6 +216,17 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const maxDurationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const analyzeAbortRef = useRef<AbortController | null>(null);
+
+  const detachRecognitionHandlers = (rec: any) => {
+    if (!rec) return;
+    rec.onstart = null;
+    rec.onaudiostart = null;
+    rec.onspeechstart = null;
+    rec.onnomatch = null;
+    rec.onresult = null;
+    rec.onerror = null;
+    rec.onend = null;
+  };
 
   const clearTimers = () => {
     if (silenceTimerRef.current) {
@@ -241,9 +260,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     if (recognitionRef.current) {
       const rec = recognitionRef.current;
       recognitionRef.current = null;
-      rec.onresult = null;
-      rec.onerror = null;
-      rec.onend = null;
+      detachRecognitionHandlers(rec);
       try {
         rec.abort();
       } catch {
@@ -303,12 +320,16 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
 
     setStep('voice');
     setStatus('idle');
+    setCaptureMode(SpeechCtor ? 'speech' : 'recorder');
     setTranscript('');
     transcriptRef.current = '';
     setTypedText('');
     setShowTextFallback(!SpeechCtor && !hasRec);
+    setCaptureNotice(null);
     setCaptureError(null);
     setNoSpeechDetected(false);
+    autoAudioFallbackUsedRef.current = false;
+    preferAudioRecorderRef.current = false;
 
     setVoiceIntent('unknown');
     setDelayMinutes(null);
@@ -335,9 +356,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       if (recognitionRef.current) {
         const rec = recognitionRef.current;
         recognitionRef.current = null;
-        rec.onresult = null;
-        rec.onerror = null;
-        rec.onend = null;
+        detachRecognitionHandlers(rec);
         try {
           rec.abort();
         } catch {
@@ -529,6 +548,17 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     const SpeechCtor = getSpeechRecognitionCtor();
     if (!SpeechCtor) return;
 
+    if (recognitionRef.current) {
+      const stale = recognitionRef.current;
+      recognitionRef.current = null;
+      detachRecognitionHandlers(stale);
+      try {
+        stale.abort();
+      } catch {
+        // ignore
+      }
+    }
+
     // One recognition instance per tap stored in ref; never call start() inside onend or onerror
     const recognition = new SpeechCtor();
     recognitionRef.current = recognition;
@@ -539,7 +569,13 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
 
     transcriptRef.current = '';
     setTranscript('');
+    setCaptureMode('speech');
+    setCaptureNotice(null);
     hadErrorRef.current = false;
+    hasStartedRef.current = false;
+    hasAudioStartedRef.current = false;
+    hasSpeechStartedRef.current = false;
+    hasFinalResultRef.current = false;
     isManualAbortRef.current = false;
     isListeningRef.current = true;
     setStatus('listening');
@@ -555,9 +591,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
           recognitionRef.current = null;
           isListeningRef.current = false;
           if (activeRec) {
-            activeRec.onresult = null;
-            activeRec.onerror = null;
-            activeRec.onend = null;
+            detachRecognitionHandlers(activeRec);
             try {
               activeRec.abort();
             } catch {
@@ -571,6 +605,27 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     };
 
     scheduleSilenceTimeout();
+
+    recognition.onstart = () => {
+      hasStartedRef.current = true;
+    };
+
+    recognition.onaudiostart = () => {
+      hasAudioStartedRef.current = true;
+    };
+
+    recognition.onspeechstart = () => {
+      hasSpeechStartedRef.current = true;
+    };
+
+    recognition.onnomatch = () => {
+      console.warn('[VoiceAIDispatchHUD] SpeechRecognition nomatch', {
+        hasStarted: hasStartedRef.current,
+        hasAudioStarted: hasAudioStartedRef.current,
+        hasSpeechStarted: hasSpeechStartedRef.current,
+        lang: recognition.lang,
+      });
+    };
 
     recognition.onresult = (event: any) => {
       if (!isOpenRef.current || isManualAbortRef.current) return;
@@ -590,6 +645,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       setTranscript(cleaned);
 
       if (hasFinal) {
+        hasFinalResultRef.current = true;
         clearTimers();
         try {
           recognition.stop();
@@ -604,23 +660,87 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     recognition.onerror = (event: any) => {
       clearTimers();
       isListeningRef.current = false;
+      const activeRec = recognitionRef.current;
       recognitionRef.current = null;
+      if (activeRec) {
+        detachRecognitionHandlers(activeRec);
+        try {
+          activeRec.abort();
+        } catch {
+          // ignore
+        }
+      }
       if (isManualAbortRef.current) return;
 
       hadErrorRef.current = true;
       const errCode = String(event?.error || 'unknown');
-      setStatus('idle');
+      const diagContext = {
+        error: errCode,
+        message: typeof event?.message === 'string' ? event.message : '',
+        hasStarted: hasStartedRef.current,
+        hasAudioStarted: hasAudioStartedRef.current,
+        hasSpeechStarted: hasSpeechStartedRef.current,
+        hasFinalResult: hasFinalResultRef.current,
+        transcriptLength: transcriptRef.current.trim().length,
+        onLine: typeof navigator !== 'undefined' ? navigator.onLine : undefined,
+        isSecureContext: typeof window !== 'undefined' ? window.isSecureContext : undefined,
+        inIframe:
+          typeof window !== 'undefined'
+            ? (() => {
+                try {
+                  return window.self !== window.top;
+                } catch {
+                  return true;
+                }
+              })()
+            : undefined,
+        lang: recognition.lang,
+        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+      };
+
+      console.warn('[VoiceAIDispatchHUD] SpeechRecognition error', diagContext);
+      if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+        navigator.permissions
+          .query({ name: 'microphone' as PermissionName })
+          .then((perm) => {
+            console.warn('[VoiceAIDispatchHUD] Microphone permission state on error:', perm.state);
+          })
+          .catch(() => {
+            // Permissions API query unsupported for microphone in this browser
+          });
+      }
 
       if (errCode === 'no-speech' || errCode === 'aborted') {
+        setStatus('idle');
         setNoSpeechDetected(true);
         return;
       }
 
+      if (errCode === 'network') {
+        preferAudioRecorderRef.current = true;
+        if (mediaRecorderSupported && !autoAudioFallbackUsedRef.current && !hasFinalResultRef.current) {
+          autoAudioFallbackUsedRef.current = true;
+          setCaptureError(null);
+          setNoSpeechDetected(false);
+          setCaptureNotice(
+            isEn
+              ? 'Browser speech service could not connect — recording audio directly for AI transcription instead.'
+              : 'O serviço de voz do navegador não respondeu — a gravar áudio diretamente para transcrição por IA.'
+          );
+          void startMediaRecorderCapture();
+          return;
+        }
+        setStatus('idle');
+        setShowTextFallback(true);
+        setCaptureError(mapSpeechErrorMessage('network', isEn));
+        return;
+      }
+
+      setStatus('idle');
       if (
         errCode === 'not-allowed' ||
         errCode === 'service-not-allowed' ||
-        errCode === 'audio-capture' ||
-        errCode === 'network'
+        errCode === 'audio-capture'
       ) {
         setShowTextFallback(true);
       }
@@ -631,7 +751,11 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     recognition.onend = () => {
       clearTimers();
       isListeningRef.current = false;
+      const activeRec = recognitionRef.current;
       recognitionRef.current = null;
+      if (activeRec) {
+        detachRecognitionHandlers(activeRec);
+      }
       if (isManualAbortRef.current || hadErrorRef.current || !isOpenRef.current) {
         return;
       }
@@ -648,10 +772,12 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
 
     try {
       recognition.start();
-    } catch {
+    } catch (startErr) {
+      console.error('[VoiceAIDispatchHUD] SpeechRecognition start() failed', startErr);
       clearTimers();
       isListeningRef.current = false;
       recognitionRef.current = null;
+      detachRecognitionHandlers(recognition);
       setStatus('idle');
       setShowTextFallback(true);
       setCaptureError(mapSpeechErrorMessage('audio-capture', isEn));
@@ -663,16 +789,22 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       setShowTextFallback(true);
       return;
     }
+    if (isListeningRef.current || mediaStreamRef.current) {
+      return;
+    }
 
     isManualAbortRef.current = false;
     hadErrorRef.current = false;
+    setCaptureMode('recorder');
 
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch (err: any) {
       const name = String(err?.name || '');
+      console.warn('[VoiceAIDispatchHUD] getUserMedia failed', { name, message: err?.message });
       setStatus('idle');
+      setCaptureNotice(null);
       setShowTextFallback(true);
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
         setCaptureError(mapSpeechErrorMessage('not-allowed', isEn));
@@ -682,11 +814,17 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       return;
     }
 
-    if (!isOpenRef.current || !isMountedRef.current || stepRef.current !== 'voice') {
+    if (
+      !isOpenRef.current ||
+      !isMountedRef.current ||
+      stepRef.current !== 'voice' ||
+      isManualAbortRef.current
+    ) {
       stream.getTracks().forEach((t) => t.stop());
       return;
     }
 
+    stopMediaTracks();
     mediaStreamRef.current = stream;
     const chosenMimeType = getSupportedRecordingMimeType();
     audioChunksRef.current = [];
@@ -696,10 +834,12 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       recorder = chosenMimeType
         ? new MediaRecorder(stream, { mimeType: chosenMimeType })
         : new MediaRecorder(stream);
-    } catch {
+    } catch (recErr) {
+      console.warn('[VoiceAIDispatchHUD] MediaRecorder constructor failed', recErr);
       stream.getTracks().forEach((t) => t.stop());
       mediaStreamRef.current = null;
       setStatus('idle');
+      setCaptureNotice(null);
       setShowTextFallback(true);
       setCaptureError(mapSpeechErrorMessage('audio-capture', isEn));
       return;
@@ -725,13 +865,15 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
       }
     };
 
-    recorder.onerror = () => {
+    recorder.onerror = (recErr) => {
+      console.warn('[VoiceAIDispatchHUD] MediaRecorder error', recErr);
       clearTimers();
       isListeningRef.current = false;
       mediaRecorderRef.current = null;
       stopMediaTracks();
       if (!isManualAbortRef.current) {
         setStatus('idle');
+        setCaptureNotice(null);
         setShowTextFallback(true);
         setCaptureError(mapSpeechErrorMessage('audio-capture', isEn));
       }
@@ -754,6 +896,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
 
       if (audioBlob.size <= 2048) {
         setStatus('idle');
+        setCaptureNotice(null);
         setNoSpeechDetected(true);
         return;
       }
@@ -765,9 +908,11 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
         const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
         if (!base64) {
           setStatus('idle');
+          setCaptureNotice(null);
           setNoSpeechDetected(true);
           return;
         }
+        setCaptureNotice(null);
         void analyzeWithServer({ audioBase64: base64, mimeType: mime });
       };
       reader.readAsDataURL(audioBlob);
@@ -784,15 +929,28 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     }
 
     setCaptureError(null);
+    setCaptureNotice(null);
     setNoSpeechDetected(false);
 
-    if (speechSupported) {
+    if (preferAudioRecorderRef.current && mediaRecorderSupported) {
+      void startMediaRecorderCapture();
+    } else if (speechSupported) {
       startWebSpeechCapture();
     } else if (mediaRecorderSupported) {
       void startMediaRecorderCapture();
     } else {
       setShowTextFallback(true);
     }
+  };
+
+  const handleRecordAudioFallback = () => {
+    if (status === 'analyzing') return;
+    cleanupCapture();
+    preferAudioRecorderRef.current = true;
+    setCaptureError(null);
+    setCaptureNotice(null);
+    setNoSpeechDetected(false);
+    void startMediaRecorderCapture();
   };
 
   const handleTextSubmit = (e: React.FormEvent) => {
@@ -817,6 +975,7 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
     setStatus('idle');
     setTranscript('');
     transcriptRef.current = '';
+    setCaptureNotice(null);
     setCaptureError(null);
     setNoSpeechDetected(false);
     setVoiceIntent('unknown');
@@ -1102,7 +1261,11 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
                     <div className="space-y-1">
                       <h3 className="font-headline font-bold text-xl text-[#0F172A] dark:text-[#F8FAFC]">
                         {status === 'listening'
-                          ? isEn
+                          ? captureMode === 'recorder'
+                            ? isEn
+                              ? 'Recording audio... Tap to Stop'
+                              : 'A gravar áudio... Toque para parar'
+                            : isEn
                             ? 'Listening... Tap to Stop'
                             : 'A escutar... Toque para parar'
                           : isEn
@@ -1116,18 +1279,32 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
                       </p>
                     </div>
 
+                    {/* Automatic audio fallback notice */}
+                    {captureNotice && (
+                      <div className="w-full p-3 rounded-2xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 text-left text-xs text-sky-800 dark:text-sky-200 flex items-start gap-2">
+                        <Sparkles size={15} className="shrink-0 mt-0.5 text-[#0284C7] dark:text-[#38BDF8]" />
+                        <span className="break-words min-w-0">{captureNotice}</span>
+                      </div>
+                    )}
+
                     {/* Live transcript preview box under the mic */}
                     {(status === 'listening' || transcript) && (
                       <div className="w-full p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-left">
                         <span className="font-mono-telemetry text-[10px] text-slate-400 uppercase tracking-wider block mb-1">
-                          {isEn ? 'LIVE TRANSCRIPT' : 'TRANSCRIÇÃO EM TEMPO REAL'}
+                          {captureMode === 'recorder'
+                            ? isEn
+                              ? 'AUDIO RECORDING'
+                              : 'GRAVAÇÃO DE ÁUDIO'
+                            : isEn
+                            ? 'LIVE TRANSCRIPT'
+                            : 'TRANSCRIÇÃO EM TEMPO REAL'}
                         </span>
                         <p className="font-body text-sm text-[#0F172A] dark:text-slate-200 italic min-h-[24px] break-words">
                           {transcript ||
-                            (status === 'listening' && !speechSupported
+                            (status === 'listening' && captureMode === 'recorder'
                               ? isEn
-                                ? 'Recording audio...'
-                                : 'A gravar áudio...'
+                                ? 'Recording audio directly (up to 15s)... Speak clearly and tap Stop when done.'
+                                : 'A gravar áudio diretamente (até 15s)... Fale claramente e toque em Parar ao terminar.'
                               : isEn
                               ? 'Waiting for speech...'
                               : 'A aguardar fala...')}
@@ -1146,15 +1323,28 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
                               : 'Sem fala detetada. Fale claramente pelo menos 3 palavras e tente novamente.'}
                           </span>
                         </div>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          icon={<RotateCcw size={14} />}
-                          onClick={handleTryAgain}
-                        >
-                          {isEn ? 'Try again' : 'Tentar novamente'}
-                        </Button>
+                        <div className="flex flex-wrap gap-2">
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            icon={<RotateCcw size={14} />}
+                            onClick={handleTryAgain}
+                          >
+                            {isEn ? 'Try again' : 'Tentar novamente'}
+                          </Button>
+                          {mediaRecorderSupported && captureMode !== 'recorder' && (
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              icon={<Mic size={14} />}
+                              onClick={handleRecordAudioFallback}
+                            >
+                              {isEn ? 'Record audio instead' : 'Gravar áudio em alternativa'}
+                            </Button>
+                          )}
+                        </div>
                       </div>
                     )}
 
@@ -1165,15 +1355,28 @@ export const VoiceAIDispatchHUD: React.FC<VoiceAIDispatchHUDProps> = ({
                           <AlertTriangle size={16} className="shrink-0 mt-0.5" />
                           <span className="break-words min-w-0">{captureError}</span>
                         </div>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          icon={<RotateCcw size={14} />}
-                          onClick={handleTryAgain}
-                        >
-                          {isEn ? 'Try again' : 'Tentar novamente'}
-                        </Button>
+                        <div className="flex flex-wrap gap-2">
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            icon={<RotateCcw size={14} />}
+                            onClick={handleTryAgain}
+                          >
+                            {isEn ? 'Try again' : 'Tentar novamente'}
+                          </Button>
+                          {mediaRecorderSupported && (
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              icon={<Mic size={14} />}
+                              onClick={handleRecordAudioFallback}
+                            >
+                              {isEn ? 'Record audio instead' : 'Gravar áudio em alternativa'}
+                            </Button>
+                          )}
+                        </div>
                       </div>
                     )}
 
